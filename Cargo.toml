@@ -1,0 +1,27 @@
+[package]
+name = "delta"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pulse_ui = { path = "ui" }
+anyhow = "1"
+blake3 = { version = "1", features = ["pure"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
+rfd = "0.15"
+roxmltree = "0.20"
+similar = "2.7"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+junction = "1"
+tempfile = "3"
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 2
+strip = true
