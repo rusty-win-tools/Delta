@@ -1,10 +1,23 @@
-# Rusty Delta
-
-![Rusty Delta](docs/images/banner.svg)
-
-[Download for Windows](https://github.com/rusty-win-tools/Delta/releases/latest)
+<p align="center"><img src="docs/images/banner.svg" width="100%" alt="Rusty Delta: Compare folders, documents and images"></p>
+<h1 align="center"><img src="docs/images/icon.svg" width="40" height="40" align="middle" alt=""> Rusty Delta</h1>
+<p align="center"><a href="#windows-downloads">Install</a> &middot; <a href="#review-a-working-set">Review a working set</a> &middot; <a href="#shortcuts">Shortcuts</a> &middot; <a href="#limits-and-privacy">Privacy</a> &middot; <a href="#build">Build</a> &middot; <a href="https://github.com/rusty-win-tools/Delta/blob/main/docs/images/icon.ico?raw=true">Windows icon</a></p>
 
 Delta compares versions without syncing, replacing or deleting them. Drop two or three files or folders, use the picker buttons, or launch `Delta.exe "left path" "right path" ["third path"]`. Use **Compare** after editing paths. Use files at every location or folders at every location. The roots can have different names.
+
+## Windows downloads
+
+Sign in to GitHub with access to this repository. Check **Settings > System > About > System type** if you're unsure which file to use.
+
+| Your PC | Installer | Portable |
+| --- | --- | --- |
+| Intel or AMD (x64) | [Install x64](https://github.com/rusty-win-tools/Delta/releases/latest/download/Delta-windows-x64.msi) | [x64 ZIP](https://github.com/rusty-win-tools/Delta/releases/latest/download/Delta-windows-x64.zip) |
+| Windows on Arm (ARM64) | [Install ARM64](https://github.com/rusty-win-tools/Delta/releases/latest/download/Delta-windows-arm64.msi) | [ARM64 ZIP](https://github.com/rusty-win-tools/Delta/releases/latest/download/Delta-windows-arm64.zip) |
+
+- **Installer:** Close the app before updating. Run the MSI, then open **Rusty Delta** from Start. It installs for your account only. Uninstall in **Settings > Apps** without removing your data or portable copies.
+- **Portable:** Extract the ZIP to a folder and run `Delta.exe`. No setup is required.
+
+The [latest release](https://github.com/rusty-win-tools/Delta/releases/latest) includes standalone executables and checksums.
+To check a download, compare its `Get-FileHash` result in PowerShell with the entry for that filename in `SHA256SUMS.txt` (portable files) or `MSI-SHA256SUMS.txt` (installers).
 
 ## Review a working set
 
@@ -45,3 +58,16 @@ Delta does not modify inputs, keep a comparison history, upload data or use tele
 ## Build
 
 Use stable Rust with the MSVC toolchain, Visual Studio C++ build tools and a Windows SDK including the resource compiler. Run `.\release.ps1` for a native release, or `cargo test --locked` for tests. Fixtures are created and cleaned up under the checkout's `target` directory. Key dependencies are the vendored `pulse_ui` (egui/eframe), `rfd`, `blake3`, `similar`, `image`, `zip`, `roxmltree` and Windows APIs. No Office installation, other Rusty app or background service is required.
+
+### Build the Windows installer
+
+From the repository root in PowerShell 7.3 or later, with the .NET 8 SDK or newer:
+
+```powershell
+.\release.ps1 -Architecture x64
+.\installer\build.ps1 -Architecture x64
+```
+
+Use `arm64` in both commands for Windows on Arm. The installer script restores WiX 5.0.2
+in a temporary folder and checks the packaged executable against the ZIP before writing
+the MSI to `dist`.
