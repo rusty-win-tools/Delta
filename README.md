@@ -17,7 +17,7 @@ Sign in to GitHub with access to this repository. Check **Settings > System > Ab
 - **Portable:** Extract the ZIP to a folder and run `Delta.exe`. No setup is required.
 
 The [latest release](https://github.com/rusty-win-tools/Delta/releases/latest) includes standalone executables and checksums.
-To check a download, compare its `Get-FileHash` result in PowerShell with the entry for that filename in `SHA256SUMS.txt` (portable files) or `MSI-SHA256SUMS.txt` (installers).
+To check a download, compare its `Get-FileHash` result in PowerShell with the entry for that filename in `SHA256SUMS.txt`.
 
 ## Review a working set
 
@@ -54,6 +54,22 @@ Use drive-letter or UNC file paths. Windows may authenticate and read data over 
 Text previews are limited to 4 MiB and 100,000 lines per side. Documents and images have a 32 MiB input limit. Document XML is capped at 12 MiB and 300,000 nodes. The combined image canvas is limited to 8192 pixels per side and 16,777,216 pixels. Binary or oversized inputs can be inspected as a hex preview of the first 64 KiB. File system timestamps, permissions and alternate streams are not compared.
 
 Delta does not modify inputs, keep a comparison history, upload data or use telemetry. The shared shell stores appearance preferences and a session lock in `%LOCALAPPDATA%\Delta`. Clipboard actions are explicit.
+
+## Worksets and offline guide
+
+Open **Worksets** from the sidebar or press **Ctrl+Alt+J**. Search page names,
+saved worksets and the built-in guide. Press Enter to open the first matching page.
+Choose **Build**, add pages in the order you use them, rearrange the steps and
+save a named workset. Reopen it under **Saved** and choose a step to go there.
+Press **Ctrl+Alt+J** again to pick up at the next step. A step changes the view;
+it never automatically runs a command. Up to 24 worksets are stored locally in
+`worksets.txt` alongside appearance settings.
+
+To reuse inputs, drop them into the app first. **Attach last drop** adds up to
+64 local paths to a draft. Saving records the paths in plain text, not the files
+or unsaved changes. Review the list and use **Open inputs in this view** to send
+it through the normal drop handler. Existing format and item limits still apply.
+Removing a workset never removes source files.
 
 ## Build
 

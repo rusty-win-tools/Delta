@@ -179,48 +179,46 @@ impl App {
                 self.clear_result();
             }
         });
-        ui.columns(self.sides(), |columns| {
+        let frame = |_| kit::card(t).inner_margin(Margin::symmetric(12, 10));
+        kit::framed_row(ui, self.sides(), frame, |columns| {
             for (i, col) in columns.iter_mut().enumerate() {
-                kit::card(t)
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(col, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(SIDES[i])
-                                    .color(side_color(t, i))
-                                    .font(kit::bold(kit::SECTION)),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if kit::glyph_button(ui, "\u{e8b7}", "Choose a folder").clicked() {
-                                    self.pick(&ctx, i, true);
-                                }
-                                if kit::glyph_button(
-                                    ui,
-                                    "\u{e8a5}",
-                                    [
-                                        "Choose a file  (Ctrl+O)",
-                                        "Choose a file  (Ctrl+Shift+O)",
-                                        "Choose a file",
-                                    ][i],
-                                )
-                                .clicked()
-                                {
-                                    self.pick(&ctx, i, false);
-                                }
-                            });
-                        });
-                        let response = ui.add_sized(
-                            [ui.available_width(), kit::CONTROL],
-                            TextEdit::singleline(&mut self.paths[i]).hint_text("Drive or UNC path"),
+                col.scope(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(SIDES[i])
+                                .color(side_color(t, i))
+                                .font(kit::bold(kit::SECTION)),
                         );
-                        if response.changed() {
-                            self.clear_result();
-                        }
-                        if !self.paths[i].is_empty() {
-                            response.on_hover_text(&self.paths[i]);
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if kit::glyph_button(ui, "\u{e8b7}", "Choose a folder").clicked() {
+                                self.pick(&ctx, i, true);
+                            }
+                            if kit::glyph_button(
+                                ui,
+                                "\u{e8a5}",
+                                [
+                                    "Choose a file  (Ctrl+O)",
+                                    "Choose a file  (Ctrl+Shift+O)",
+                                    "Choose a file",
+                                ][i],
+                            )
+                            .clicked()
+                            {
+                                self.pick(&ctx, i, false);
+                            }
+                        });
                     });
+                    let response = ui.add_sized(
+                        [ui.available_width(), kit::CONTROL],
+                        TextEdit::singleline(&mut self.paths[i]).hint_text("Drive or UNC path"),
+                    );
+                    if response.changed() {
+                        self.clear_result();
+                    }
+                    if !self.paths[i].is_empty() {
+                        response.on_hover_text(&self.paths[i]);
+                    }
+                });
             }
         });
     }
