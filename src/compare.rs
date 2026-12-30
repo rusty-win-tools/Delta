@@ -10,16 +10,27 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
     io::Read,
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
     path::{Component, Path, PathBuf, Prefix},
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_READ, FILE_SHARE_WRITE,
+use windows_sys::Win32::{
+    Storage::FileSystem::{
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileAttributeTagInfo, GetFileInformationByHandleEx,
+    },
+    System::SystemServices::{IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK},
 };
 
 const MAX_PREVIEW: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 200_000;
+pub const SIDES: [&str; 3] = ["Left", "Right", "Third"];
+pub const PAIRS: [[usize; 2]; 3] = [[0, 1], [0, 2], [1, 2]];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
@@ -33,7 +44,7 @@ impl Item {
         match self {
             Self::Folder => "Folder".into(),
             Self::File { size, .. } => pulse_ui::bytes(*size),
-            Self::Unavailable(_) => "Skipped".into(),
+            Self::Unavailable(_) => "Unknown".into(),
         }
     }
 
@@ -52,6 +63,10 @@ pub enum Status {
     Changed,
     Left,
     Right,
+    Third,
+    Missing(usize),
+    Partial,
+    Conflict,
     TypeConflict,
     Skipped,
 }
@@ -63,36 +78,122 @@ impl Status {
             Self::Changed => "Changed",
             Self::Left => "Left only",
             Self::Right => "Right only",
+            Self::Third => "Third only",
+            Self::Missing(side) => ["No left", "No right", "No third"][side],
+            Self::Partial => "Missing + unknown",
+            Self::Conflict => "Conflict",
             Self::TypeConflict => "Type conflict",
-            Self::Skipped => "Skipped",
+            Self::Skipped => "Unknown",
         }
+    }
+
+    pub fn conflict(self) -> bool {
+        matches!(self, Self::Changed | Self::Conflict | Self::TypeConflict)
+    }
+
+    pub fn different(self) -> bool {
+        !matches!(self, Self::Same | Self::Skipped)
     }
 }
 
 #[derive(Clone)]
-pub struct Pair {
+pub struct Row {
     pub name: String,
-    pub paths: [PathBuf; 2],
-    pub entries: [Option<Item>; 2],
+    pub paths: Vec<PathBuf>,
+    pub entries: Vec<Option<Item>>,
     pub status: Status,
 }
 
-impl Pair {
-    fn new(name: String, paths: [PathBuf; 2], entries: [Option<Item>; 2]) -> Self {
-        let status = match &entries {
-            [Some(Item::Unavailable(_)), _] | [_, Some(Item::Unavailable(_))] => Status::Skipped,
-            [None, Some(_)] => Status::Right,
-            [Some(_), None] => Status::Left,
-            [a, b] if a == b => Status::Same,
-            [Some(Item::File { .. }), Some(Item::File { .. })] => Status::Changed,
-            _ => Status::TypeConflict,
-        };
+fn classify(entries: &[Option<Item>]) -> Status {
+    let mut first = None;
+    let mut missing = 0;
+    let mut unknown = false;
+    let mut divergent = false;
+    for entry in entries {
+        match entry {
+            None => missing += 1,
+            Some(Item::Unavailable(_)) => unknown = true,
+            Some(item) => {
+                let other = *first.get_or_insert(item);
+                if matches!(other, Item::Folder) != matches!(item, Item::Folder) {
+                    return Status::TypeConflict;
+                }
+                divergent |= item != other;
+            }
+        }
+    }
+    // A known disagreement remains a conflict even if another source failed.
+    if divergent {
+        if entries.len() == 2 {
+            Status::Changed
+        } else {
+            Status::Conflict
+        }
+    } else if unknown && missing > 0 && first.is_some() {
+        Status::Partial
+    } else if unknown {
+        Status::Skipped
+    } else if missing == 0 || first.is_none() {
+        Status::Same
+    } else if entries.len() - missing == 1 {
+        [Status::Left, Status::Right, Status::Third]
+            [entries.iter().position(Option::is_some).unwrap()]
+    } else {
+        Status::Missing(entries.iter().position(Option::is_none).unwrap())
+    }
+}
+
+impl Row {
+    fn new(name: String, paths: Vec<PathBuf>, entries: Vec<Option<Item>>) -> Self {
+        let status = classify(&entries);
         Self {
             name,
             paths,
             entries,
             status,
         }
+    }
+
+    pub fn unknown(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry, Some(Item::Unavailable(_))))
+    }
+
+    pub fn pair_status(&self, [a, b]: [usize; 2]) -> Status {
+        match (&self.entries[a], &self.entries[b]) {
+            (Some(Item::Unavailable(_)), _) | (_, Some(Item::Unavailable(_))) => Status::Skipped,
+            (None, Some(_)) => Status::Right,
+            (Some(_), None) => Status::Left,
+            (x, y) if x == y => Status::Same,
+            (Some(Item::File { .. }), Some(Item::File { .. })) => Status::Changed,
+            _ => Status::TypeConflict,
+        }
+    }
+
+    pub fn best_pair(&self) -> [usize; 2] {
+        if self.entries.len() == 2 {
+            return PAIRS[0];
+        }
+        // Prefer an actual difference, not an arbitrary order or time stamp.
+        PAIRS
+            .into_iter()
+            .min_by_key(|&pair| match self.pair_status(pair) {
+                Status::Changed => 0,
+                Status::TypeConflict => 1,
+                Status::Left | Status::Right => 2,
+                Status::Same if self.entries[pair[0]].is_some() => 3,
+                _ => 4,
+            })
+            .unwrap()
+    }
+
+    pub fn select(&self, pair: [usize; 2]) -> Self {
+        Self::new(
+            self.name.clone(),
+            pair.map(|s| self.paths[s].clone()).into(),
+            pair.map(|s| self.entries[s].clone()).into(),
+        )
     }
 
     pub fn viewable(&self) -> bool {
@@ -104,35 +205,78 @@ impl Pair {
 }
 
 pub struct Comparison {
-    pub roots: [PathBuf; 2],
+    pub roots: Vec<PathBuf>,
     pub directory: bool,
-    pub rows: Vec<Pair>,
+    pub rows: Vec<Row>,
     pub differences: usize,
+    pub conflicts: usize,
     pub skipped: usize,
+    pub root_issues: Vec<String>,
+}
+
+fn check_attributes(attributes: u32, tag: Option<u32>) -> Result<()> {
+    ensure!(
+        attributes
+            & (FILE_ATTRIBUTE_OFFLINE
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN)
+            == 0,
+        "Offline or online-only. Make it available on this device, then rescan."
+    );
+    ensure!(
+        attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            || tag.is_some_and(|tag| tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD),
+        "Link or unsupported reparse point."
+    );
+    Ok(())
+}
+
+fn checked_metadata(file: &File, path: &Path) -> Result<fs::Metadata> {
+    let meta = file.metadata()?;
+    let attributes = meta.file_attributes();
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    let tag = if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        // Query the pinned handle, not a path that could have been swapped for a link.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileAttributeTagInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        };
+        (ok != 0).then_some(info.ReparseTag)
+    } else {
+        None
+    };
+    check_attributes(attributes, tag).with_context(|| path.display().to_string())?;
+    Ok(meta)
 }
 
 fn open(path: &Path, ancestor: bool) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .share_mode(if ancestor {
-            FILE_SHARE_READ | FILE_SHARE_WRITE
-        } else {
-            FILE_SHARE_READ
-        })
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+    // Do not request data access from the provider until offline flags and the
+    // reparse tag are known. Keep the no-delete metadata handle pinned meanwhile.
+    let mut options = OpenOptions::new();
+    let pin = options
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
+        )
+        .open(path)
+        .with_context(|| format!("Cannot inspect {}", path.display()))?;
+    let meta = checked_metadata(&pin, path)?;
+    if meta.is_dir() {
+        return Ok(pin);
+    }
+    ensure!(!ancestor, "Not a folder: {}", path.display());
+    ensure!(meta.is_file(), "Expected a regular file.");
+    let file = options
+        .access_mode(FILE_GENERIC_READ)
+        .share_mode(FILE_SHARE_READ)
         .open(path)
         .with_context(|| format!("Cannot read {}", path.display()))?;
-    let meta = file.metadata()?;
-    ensure!(
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-        "Link or reparse point: {}",
-        path.display()
-    );
-    ensure!(
-        !ancestor || meta.is_dir(),
-        "Not a folder: {}",
-        path.display()
-    );
+    checked_metadata(&file, path)?;
     Ok(file)
 }
 
@@ -152,11 +296,29 @@ fn checked_path(input: &Path) -> Result<PathBuf> {
     };
     for part in path.components() {
         match part {
-            Component::Prefix(p)
-                if !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
-            {
-                bail!("Network and device paths are not supported.")
-            }
+            Component::Prefix(p) => match p.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                    for name in [server, share] {
+                        let name = name.to_str().context("Invalid UNC path.")?;
+                        ensure!(
+                            !name.is_empty()
+                                && !name.ends_with([' ', '.'])
+                                && !name.contains([':', '\\', '/', '?', '*', '<', '>', '"', '|'])
+                                && !name.contains(char::is_control),
+                            "Use a UNC file share such as \\\\server\\share."
+                        );
+                    }
+                    let share = share.to_str().context("Invalid UNC share.")?;
+                    ensure!(
+                        !["IPC$", "PIPE", "MAILSLOT"]
+                            .iter()
+                            .any(|s| share.eq_ignore_ascii_case(s)),
+                        "Choose a file share, not a device."
+                    );
+                }
+                _ => bail!("Device paths are not supported."),
+            },
             Component::ParentDir => bail!("Choose a path without parent traversal."),
             Component::Normal(s) => {
                 let name = s.to_str().context("File name is not valid Unicode.")?;
@@ -169,7 +331,10 @@ fn checked_path(input: &Path) -> Result<PathBuf> {
                         .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
                 });
                 ensure!(
-                    !reserved && !name.contains([':', '\\', '/']) && !name.ends_with([' ', '.']),
+                    !reserved
+                        && !name.contains([':', '\\', '/', '?', '*', '<', '>', '"', '|'])
+                        && !name.contains(char::is_control)
+                        && !name.ends_with([' ', '.']),
                     "Unsupported file name: {name:?}"
                 );
             }
@@ -223,13 +388,13 @@ fn read(file: &mut File, retain: bool, p: &Progress) -> Result<(Item, Vec<u8>)> 
     ))
 }
 
-type Pairs = BTreeMap<PathBuf, [Option<Item>; 2]>;
+type Entries = BTreeMap<PathBuf, [Option<Item>; 3]>;
 
 fn visit(
     root: &Path,
     dir: &Path,
     side: usize,
-    entries: &mut Pairs,
+    entries: &mut Entries,
     progress: &mut Progress,
 ) -> Result<()> {
     ensure!(
@@ -240,7 +405,12 @@ fn visit(
     for child in fs::read_dir(&path).with_context(|| format!("Cannot read {}", path.display()))? {
         let relative = dir.join(child?.file_name());
         let full = root.join(&relative);
-        progress.step(if side == 0 { "Left" } else { "Right" }, &full)?;
+        progress.step(SIDES[side], &full)?;
+        ensure!(
+            entries.len() < MAX_ENTRIES || entries.contains_key(&relative),
+            "Comparison exceeds {MAX_ENTRIES} entries."
+        );
+        entries.entry(relative.clone()).or_default();
         let mut probe = || -> Result<Item> {
             checked_path(&full)?;
             let mut file = open(&full, false)?;
@@ -253,41 +423,80 @@ fn visit(
         };
         let item = probe().unwrap_or_else(|e| Item::Unavailable(format!("{e:#}")));
         progress.check()?;
-        ensure!(
-            entries.len() < MAX_ENTRIES || entries.contains_key(&relative),
-            "Comparison exceeds {MAX_ENTRIES} entries."
-        );
         entries.entry(relative).or_default()[side] = Some(item);
     }
     Ok(())
 }
 
-pub fn compare(input: [PathBuf; 2], p: &mut Progress) -> Result<Comparison> {
-    let roots = [checked_path(&input[0])?, checked_path(&input[1])?];
-    let (_left_pins, mut left) = lock_path(&roots[0])?;
-    let (_right_pins, mut right) = lock_path(&roots[1])?;
-    let directory = left.metadata()?.is_dir();
+pub fn compare(input: impl IntoIterator<Item = PathBuf>, p: &mut Progress) -> Result<Comparison> {
+    let roots: Vec<_> = input
+        .into_iter()
+        .map(|path| checked_path(&path))
+        .collect::<Result<_>>()?;
     ensure!(
-        directory == right.metadata()?.is_dir(),
-        "Choose two files or two folders."
+        (2..=3).contains(&roots.len()),
+        "Choose two or three locations."
     );
+    let mut directory = None;
+    let mut entries = Vec::new();
+    let mut pairs = Entries::new();
+    let mut root_issues = Vec::new();
+    for (side, root) in roots.iter().enumerate() {
+        p.step(SIDES[side], root)?;
+        let mut probe = || -> Result<Item> {
+            let (_pins, mut file) = lock_path(root)?;
+            if file.metadata()?.is_dir() {
+                visit(root, Path::new(""), side, &mut pairs, p)?;
+                Ok(Item::Folder)
+            } else {
+                Ok(read(&mut file, false, p)?.0)
+            }
+        };
+        let entry = match probe() {
+            Ok(item) => {
+                let folder = item == Item::Folder;
+                ensure!(
+                    *directory.get_or_insert(folder) == folder,
+                    "Use files for all locations or folders for all locations."
+                );
+                item
+            }
+            Err(e) => {
+                p.check()?;
+                let issue = format!("{} unavailable: {e:#}", SIDES[side]);
+                root_issues.push(issue.clone());
+                Item::Unavailable(issue)
+            }
+        };
+        entries.push(Some(entry));
+    }
+    let directory = directory.context(root_issues.join("\n"))?;
+    if !directory && roots.len() == 2 && !root_issues.is_empty() {
+        bail!("{}", root_issues.join("\n"));
+    }
     let rows = if directory {
-        let mut pairs = Pairs::new();
-        for (side, root) in roots.iter().enumerate() {
-            visit(root, Path::new(""), side, &mut pairs, p)?;
-        }
         // A missing match below an unreadable directory is unknown, not proof
         // that a file exists on just one side.
-        for side in 0..2 {
+        for (side, root) in entries.iter().enumerate() {
+            p.check()?;
             let blocked: HashSet<_> = pairs
                 .iter()
                 .filter(|(_, entries)| matches!(entries[side], Some(Item::Unavailable(_))))
                 .map(|(key, _)| key.clone())
                 .collect();
-            if !blocked.is_empty() {
+            let unavailable = matches!(root, Some(Item::Unavailable(_)));
+            if unavailable || !blocked.is_empty() {
                 for (key, entries) in &mut pairs {
-                    if entries[side].is_none()
-                        && let Some(parent) = key.ancestors().skip(1).find(|p| blocked.contains(*p))
+                    if entries[side].is_some() {
+                        continue;
+                    }
+                    if unavailable {
+                        entries[side] = Some(Item::Unavailable(format!(
+                            "{} folder unavailable. Check access or reconnect, then rescan.",
+                            SIDES[side]
+                        )));
+                    } else if let Some(parent) =
+                        key.ancestors().skip(1).find(|p| blocked.contains(*p))
                     {
                         entries[side] = Some(Item::Unavailable(format!(
                             "Could not inspect {}",
@@ -300,32 +509,33 @@ pub fn compare(input: [PathBuf; 2], p: &mut Progress) -> Result<Comparison> {
         pairs
             .into_iter()
             .map(|(key, entries)| {
-                Pair::new(
+                Row::new(
                     key.display().to_string(),
-                    roots.each_ref().map(|root| root.join(&key)),
-                    entries,
+                    roots.iter().map(|root| root.join(&key)).collect(),
+                    entries.into_iter().take(roots.len()).collect(),
                 )
             })
             .collect()
     } else {
-        p.step("Left", &roots[0])?;
-        let a = read(&mut left, false, p)?.0;
-        p.step("Right", &roots[1])?;
-        let b = read(&mut right, false, p)?.0;
-        vec![Pair::new(
-            "File comparison".into(),
-            roots.clone(),
-            [Some(a), Some(b)],
-        )]
+        let title = roots
+            .iter()
+            .filter_map(|path| path.file_name())
+            .map(|name| name.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("  /  ");
+        vec![Row::new(title, roots.clone(), entries)]
     };
-    let skipped = rows.iter().filter(|r| r.status == Status::Skipped).count();
-    let differences = rows.iter().filter(|r| r.status != Status::Same).count() - skipped;
+    let skipped = rows.iter().filter(|r| r.unknown()).count();
+    let differences = rows.iter().filter(|r| r.status.different()).count();
+    let conflicts = rows.iter().filter(|r| r.status.conflict()).count();
     Ok(Comparison {
         roots,
         directory,
         rows,
         differences,
+        conflicts,
         skipped,
+        root_issues,
     })
 }
 
@@ -339,8 +549,11 @@ pub struct Preview {
     pub warning: Option<String>,
 }
 
-pub fn preview(pair: &Pair, ctx: &egui::Context, p: &mut Progress) -> Result<Preview> {
-    ensure!(pair.viewable(), "Select a readable file.");
+pub fn preview(pair: &Row, ctx: &egui::Context, p: &mut Progress) -> Result<Preview> {
+    ensure!(
+        pair.entries.len() == 2 && pair.viewable(),
+        "Select a readable file pair."
+    );
     let mut data = [Vec::new(), Vec::new()];
     let mut sizes = [0; 2];
     let mut formats = [None, None];
@@ -397,6 +610,116 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accepts_drive_and_unc_shares_without_allowing_device_or_stream_names() -> Result<()> {
+        for path in [
+            r"Z:\mapped\release",
+            r"\\files.example\design$\v2",
+            r"\\?\UNC\host\share\notes",
+        ] {
+            assert_eq!(checked_path(Path::new(path))?, Path::new(path));
+        }
+        for path in [
+            r"\\.\PhysicalDrive0",
+            r"\\?\GLOBALROOT\Device",
+            r"\\server\pipe\any",
+            r"\\server\IPC$\data",
+            r"\\server\share\..\outside",
+            r"\\server\share\file:stream",
+            r"\\server\share\CON.txt",
+        ] {
+            assert!(checked_path(Path::new(path)).is_err(), "{path}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hydrated_cloud_files_are_distinct_from_recall_placeholders_and_links() {
+        let point = FILE_ATTRIBUTE_REPARSE_POINT;
+        let cloud = Some(IO_REPARSE_TAG_CLOUD | 0x3000);
+        assert!(check_attributes(point, cloud).is_ok());
+        for flag in [
+            FILE_ATTRIBUTE_OFFLINE,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        ] {
+            assert!(check_attributes(point | flag, cloud).is_err());
+            assert!(check_attributes(flag, None).is_err());
+        }
+        assert!(check_attributes(point, None).is_err());
+        assert!(check_attributes(point, Some(0xa000000c)).is_err());
+    }
+
+    #[test]
+    fn three_sources_preserve_all_versions_and_pair_filters_ignore_clocks() -> Result<()> {
+        let dir = crate::fixture()?;
+        let roots = ["local", "mapped", "synced"].map(|name| dir.path().join(name));
+        for (i, root) in roots.iter().enumerate() {
+            fs::create_dir(root)?;
+            fs::write(root.join("same"), "unchanged")?;
+            fs::write(root.join("split"), ["A", "A", "B"][i])?;
+            fs::write(root.join("three"), [i as u8])?;
+            if i != 1 {
+                fs::write(root.join("copies"), "two")?;
+            }
+        }
+        File::options()
+            .write(true)
+            .open(roots[0].join("same"))?
+            .set_modified(std::time::UNIX_EPOCH)?;
+        fs::write(roots[2].join("extra"), "third")?;
+        fs::write(roots[2].join("kind"), "x")?;
+        fs::create_dir(roots[1].join("kind"))?;
+        let mut p = Progress::default();
+        let result = compare(roots, &mut p)?;
+        let row = |name: &str| result.rows.iter().find(|row| row.name == name).unwrap();
+        assert_eq!(row("same").status, Status::Same);
+        assert_eq!(row("copies").status, Status::Missing(1));
+        assert_eq!(row("extra").status, Status::Third);
+        assert_eq!(row("kind").status, Status::TypeConflict);
+        assert_eq!(row("split").status, Status::Conflict);
+        assert_eq!(row("three").status, Status::Conflict);
+        assert_eq!(result.conflicts, 3);
+        let split = row("split");
+        assert!(!crate::Filter::Pair([0, 1]).matches(split, false));
+        assert!(crate::Filter::Pair([1, 2]).matches(split, false));
+        assert!(!crate::Filter::ToReview.matches(split, true));
+        assert_eq!(split.best_pair(), [0, 2]);
+        assert!(matches!(
+            preview(&split.select([1, 2]), &egui::Context::default(), &mut p)?.content,
+            Content::Lines(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn inaccessible_location_cannot_imply_a_missing_copy_or_hide_a_known_conflict() -> Result<()> {
+        let dir = crate::fixture()?;
+        let roots = ["local", "remote", "offline"].map(|name| dir.path().join(name));
+        for root in &roots[..2] {
+            fs::create_dir(root)?;
+            fs::write(root.join("equal"), "same")?;
+        }
+        fs::write(roots[0].join("conflict"), "A")?;
+        fs::write(roots[1].join("conflict"), "B")?;
+        fs::write(roots[0].join("partial"), "only known copy")?;
+        let result = compare(roots, &mut Progress::default())?;
+        assert_eq!(result.skipped, 3);
+        assert_eq!(result.conflicts, 1);
+        assert_eq!(result.differences, 2);
+        assert_eq!(result.root_issues.len(), 1);
+        for row in &result.rows {
+            assert!(crate::Filter::Skipped.matches(row, false));
+            assert_eq!(
+                crate::Filter::Missing.matches(row, false),
+                row.name == "partial"
+            );
+            assert_ne!(row.status, Status::Left);
+            assert!(!crate::Filter::Pair([1, 2]).matches(row, false));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn recursive_content_match_type_conflicts_and_one_sided_names() -> Result<()> {
         let temp = crate::fixture()?;
         let a = temp.path().join("a");
@@ -441,6 +764,32 @@ mod tests {
         assert_eq!(row.status, Status::Changed);
         fs::write(&b, "third\n")?;
         assert!(preview(row, &egui::Context::default(), &mut p).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn locked_third_file_allows_pair_review_and_retry_without_claiming_absence() -> Result<()> {
+        let temp = crate::fixture()?;
+        let paths = ["first.txt", "second.txt", "third.txt"].map(|n| temp.path().join(n));
+        for (i, path) in paths.iter().enumerate() {
+            fs::write(path, format!("edit {i}"))?;
+        }
+        let mut p = Progress::default();
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&paths[2])?;
+        let result = compare(paths.clone(), &mut p)?;
+        let row = &result.rows[0];
+        assert!(row.unknown() && row.status == Status::Conflict);
+        assert_eq!(row.pair_status([1, 2]), Status::Skipped);
+        assert!(preview(&row.select([0, 1]), &egui::Context::default(), &mut p).is_ok());
+        drop(lock);
+        let refreshed = compare(paths.clone(), &mut p)?;
+        let selected = refreshed.rows[0].select([1, 2]);
+        assert_eq!(selected.status, Status::Changed);
+        fs::write(&paths[2], "later edit")?;
+        assert!(preview(&selected, &egui::Context::default(), &mut p).is_err());
         Ok(())
     }
 

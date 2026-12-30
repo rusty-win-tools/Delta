@@ -8,9 +8,9 @@ mod text;
 mod work;
 
 use anyhow::Result;
-use compare::{Comparison, Preview, Status};
+use compare::{Comparison, PAIRS, Preview, Row, SIDES, Status};
 use pulse_ui::{Shell, eframe, egui::*};
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashSet, path::PathBuf, sync::Arc};
 use work::Job;
 
 const COMPARE: usize = 0;
@@ -28,10 +28,14 @@ enum Output {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filter {
+    ToReview,
     Differences,
+    Conflicts,
+    Missing,
     LeftOnly,
     RightOnly,
-    Changed,
+    ThirdOnly,
+    Pair([usize; 2]),
     Same,
     Skipped,
     All,
@@ -40,24 +44,35 @@ enum Filter {
 impl Filter {
     fn label(self) -> &'static str {
         match self {
+            Self::ToReview => "To review",
             Self::Differences => "Differences",
+            Self::Conflicts => "Conflicts",
+            Self::Missing => "Missing copies",
             Self::LeftOnly => "Left only",
             Self::RightOnly => "Right only",
-            Self::Changed => "Changed",
+            Self::ThirdOnly => "Third only",
+            Self::Pair([0, 1]) => "Left ≠ Right",
+            Self::Pair([0, 2]) => "Left ≠ Third",
+            Self::Pair(_) => "Right ≠ Third",
             Self::Same => "Same",
-            Self::Skipped => "Skipped",
+            Self::Skipped => "Unknown",
             Self::All => "All paths",
         }
     }
 
-    fn matches(self, status: Status) -> bool {
+    fn matches(self, row: &Row, reviewed: bool) -> bool {
+        let status = row.status;
         match self {
-            Self::Differences => !matches!(status, Status::Same | Status::Skipped),
+            Self::ToReview => !reviewed && status != Status::Same,
+            Self::Differences => status.different(),
+            Self::Conflicts => status.conflict(),
+            Self::Missing => row.entries.iter().any(Option::is_none),
             Self::LeftOnly => status == Status::Left,
             Self::RightOnly => status == Status::Right,
-            Self::Changed => matches!(status, Status::Changed | Status::TypeConflict),
+            Self::ThirdOnly => status == Status::Third,
+            Self::Pair(pair) => row.pair_status(pair).different(),
             Self::Same => status == Status::Same,
-            Self::Skipped => status == Status::Skipped,
+            Self::Skipped => row.unknown(),
             Self::All => true,
         }
     }
@@ -66,12 +81,15 @@ impl Filter {
 struct App {
     shell: Shell,
     page: usize,
-    paths: [String; 2],
+    paths: [String; 3],
+    third: bool,
     comparison: Option<Arc<Comparison>>,
     visible: Vec<usize>,
     query: String,
     filter: Filter,
     active: Option<usize>,
+    pair: [usize; 2],
+    reviewed: HashSet<usize>,
     preview: Option<Box<Preview>>,
     job: Option<Job<Output>>,
     error: Option<String>,
@@ -80,7 +98,7 @@ struct App {
 impl App {
     fn new(ctx: &Context, shell: Shell) -> Self {
         let mut args = std::env::args_os().skip(1);
-        let paths = std::array::from_fn(|_| {
+        let paths: [String; 3] = std::array::from_fn(|_| {
             args.next()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default()
@@ -88,12 +106,15 @@ impl App {
         let mut app = Self {
             shell,
             page: COMPARE,
+            third: !paths[2].is_empty(),
             paths,
             comparison: None,
             visible: Vec::new(),
             query: String::new(),
             filter: Filter::All,
             active: None,
+            pair: PAIRS[0],
+            reviewed: HashSet::new(),
             preview: None,
             job: None,
             error: None,
@@ -104,14 +125,22 @@ impl App {
         app
     }
 
+    fn sides(&self) -> usize {
+        if self.third { 3 } else { 2 }
+    }
+
     fn ready(&self) -> bool {
-        self.paths.iter().all(|v| !v.is_empty())
+        self.paths[..self.sides()]
+            .iter()
+            .all(|v| !v.trim().is_empty())
     }
 
     fn clear_result(&mut self) {
         self.comparison = None;
         self.preview = None;
         self.active = None;
+        self.reviewed.clear();
+        self.visible.clear();
         self.error = None;
         self.page = COMPARE;
     }
@@ -121,7 +150,10 @@ impl App {
             return;
         }
         self.clear_result();
-        let roots = self.paths.each_ref().map(PathBuf::from);
+        let roots: Vec<_> = self.paths[..self.sides()]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
         let worker_ctx = ctx.clone();
         self.job = Some(Job::start(
             ctx,
@@ -129,7 +161,7 @@ impl App {
             true,
             move |p| {
                 let comparison = compare::compare(roots, p)?;
-                let preview = if comparison.directory {
+                let preview = if comparison.directory || comparison.roots.len() == 3 {
                     None
                 } else {
                     Some(Box::new(compare::preview(
@@ -146,11 +178,7 @@ impl App {
 
     fn pick(&mut self, ctx: &Context, side: usize, folder: bool) {
         self.job = Some(Job::start(ctx, "Choose a path…", false, move |_| {
-            let dialog = rfd::FileDialog::new().set_title(if side == 0 {
-                "Choose left side"
-            } else {
-                "Choose right side"
-            });
+            let dialog = rfd::FileDialog::new().set_title(format!("{} location", SIDES[side]));
             Ok(Output::Picked(
                 side,
                 if folder {
@@ -167,7 +195,19 @@ impl App {
         let Some(result) = &self.comparison else {
             return;
         };
-        let pair = result.rows[index].clone();
+        let sides = match self.filter {
+            Filter::Pair(pair) => pair,
+            _ => result.rows[index].best_pair(),
+        };
+        self.inspect_pair(ctx, index, sides);
+    }
+
+    fn inspect_pair(&mut self, ctx: &Context, index: usize, sides: [usize; 2]) {
+        let Some(result) = &self.comparison else {
+            return;
+        };
+        let pair = result.rows[index].select(sides);
+        self.pair = sides;
         self.page = INSPECT;
         self.active = Some(index);
         self.preview = None;
@@ -228,7 +268,9 @@ impl App {
                     .iter()
                     .enumerate()
                     .filter_map(|(index, row)| {
-                        (self.filter.matches(row.status) && filter.matches(&row.name))
+                        let reviewed =
+                            self.filter == Filter::ToReview && self.reviewed.contains(&index);
+                        (self.filter.matches(row, reviewed) && filter.matches(&row.name))
                             .then_some(index)
                     }),
             );
@@ -251,7 +293,8 @@ impl App {
                     Filter::All
                 };
                 self.query.clear();
-                self.page = if result.directory { COMPARE } else { INSPECT };
+                self.page = if preview.is_some() { INSPECT } else { COMPARE };
+                self.pair = PAIRS[0];
                 self.active = preview.as_ref().map(|_| 0);
                 self.preview = preview;
                 self.comparison = Some(result);
@@ -274,21 +317,31 @@ impl App {
         }
         let dropped = pulse_ui::dropped(ctx);
         if !dropped.is_empty() {
+            if dropped.len() > 3 {
+                self.shell
+                    .notice("Drop up to three files or three folders at a time.");
+                return;
+            }
             self.clear_result();
             if dropped.len() == 1 {
-                let side = if self.paths[0].is_empty() {
-                    0
-                } else if self.paths[1].is_empty() {
-                    1
-                } else {
-                    usize::from(
-                        ctx.pointer_hover_pos()
-                            .is_some_and(|pos| pos.x > ctx.content_rect().center().x),
-                    )
-                };
+                let count = self.sides();
+                let side = self.paths[..count]
+                    .iter()
+                    .position(String::is_empty)
+                    .unwrap_or_else(|| {
+                        let rect = ctx.available_rect();
+                        let x = ctx.pointer_hover_pos().map_or(0., |pos| pos.x - rect.min.x);
+                        ((x / rect.width() * count as f32) as usize).min(count - 1)
+                    });
                 self.paths[side] = dropped[0].display().to_string();
             } else {
-                self.paths = [0, 1].map(|i| dropped[i].display().to_string());
+                self.third = dropped.len() == 3;
+                self.paths = std::array::from_fn(|i| {
+                    dropped
+                        .get(i)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                });
                 self.run(ctx);
             }
             return;

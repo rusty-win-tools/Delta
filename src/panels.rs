@@ -1,5 +1,5 @@
 use super::*;
-use compare::{Content, Item, Pair};
+use compare::{Content, Item};
 use pulse_ui::{self as kit, Palette};
 
 const ROW: f32 = 54.;
@@ -8,10 +8,12 @@ fn tint(t: Palette, status: Status) -> Color32 {
     match status {
         Status::Same => t.sub,
         Status::Changed => t.series[1],
-        Status::TypeConflict => t.danger,
+        Status::Conflict | Status::TypeConflict => t.danger,
         Status::Left => t.series[2],
         Status::Right => t.series[0],
-        Status::Skipped => t.warning,
+        Status::Third => t.series[3],
+        Status::Missing(_) => t.series[4],
+        Status::Skipped | Status::Partial => t.warning,
     }
 }
 
@@ -23,8 +25,8 @@ fn caption(item: &Item) -> String {
     }
 }
 
-fn copy_options(ui: &mut Ui, pair: &Pair, side: usize) {
-    let name = ["left", "right"][side];
+fn copy_options(ui: &mut Ui, pair: &Row, side: usize) {
+    let name = SIDES[side];
     if let Some(entry) = &pair.entries[side] {
         if ui.button(format!("Copy {name} path")).clicked() {
             ui.ctx().copy_text(pair.paths[side].display().to_string());
@@ -39,7 +41,20 @@ fn copy_options(ui: &mut Ui, pair: &Pair, side: usize) {
     }
 }
 
-fn row(ui: &mut Ui, t: Palette, pair: &Pair, selected: bool) -> Response {
+fn side_color(t: Palette, side: usize) -> Color32 {
+    [t.series[2], t.series[0], t.series[3]][side]
+}
+
+fn relation(row: &Row, pair: [usize; 2]) -> String {
+    match row.pair_status(pair) {
+        Status::Left => format!("{} only", SIDES[pair[0]]),
+        Status::Right => format!("{} only", SIDES[pair[1]]),
+        Status::Same if row.entries[pair[0]].is_none() => "Both absent".into(),
+        status => status.label().into(),
+    }
+}
+
+fn row(ui: &mut Ui, t: Palette, pair: &Row, selected: bool, reviewed: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
     response.widget_info(|| {
         WidgetInfo::selected(
@@ -57,58 +72,54 @@ fn row(ui: &mut Ui, t: Palette, pair: &Pair, selected: bool) -> Response {
     } else {
         t.panel
     };
-    let width = (rect.width() - 118.) * 0.5;
-    let middle = Rect::from_center_size(rect.center(), vec2(116., rect.height()));
-    ui.painter()
-        .rect_filled(middle, 3, t.panel.lerp_to_gamma(status, 0.1));
+    ui.painter().rect_filled(rect, 6, bg);
+    let width = rect.width() / pair.entries.len() as f32;
+    let mut label = pair.status.label().to_owned();
+    if pair.status.conflict() && pair.unknown() {
+        label.push_str(" + unknown");
+    }
+    if reviewed {
+        label.push_str("  ·  Reviewed");
+    }
+    let top = Rect::from_min_size(rect.min + vec2(10., 4.), vec2(rect.width() - 20., 21.));
     kit::text(
         ui,
-        middle.shrink(4.),
-        pair.status.label(),
+        Rect::from_min_max(top.min, top.max - vec2(206., 0.)),
+        &pair.name,
+        kit::bold(kit::BODY),
+        t.ink,
+        Align::Min,
+    );
+    kit::text(
+        ui,
+        Rect::from_min_max(top.right_top() - vec2(206., 0.), top.max),
+        &label,
         kit::bold(kit::CAPTION),
         status,
-        Align::Center,
+        Align::Max,
     );
     for (i, item) in pair.entries.iter().enumerate() {
-        let top = rect.min + vec2((width + 118.) * i as f32, 0.);
-        let side = Rect::from_min_size(top, vec2(width, rect.height()));
-        ui.painter()
-            .rect_filled(side, 5, if item.is_some() { bg } else { t.base });
-        match item {
-            Some(item) => {
-                let name = if pair.paths[0].file_name() != pair.paths[1].file_name() {
-                    pair.paths[i]
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                } else {
-                    (&pair.name).into()
-                };
-                let line = |y| Rect::from_min_size(top + vec2(12., y), vec2(width - 22., 21.));
-                let color = if pair.status == Status::Same {
-                    t.ink
-                } else {
-                    [t.series[2], t.series[0]][i]
-                };
-                kit::text(ui, line(5.), &name, kit::bold(kit::BODY), color, Align::Min);
-                kit::text(
-                    ui,
-                    line(28.),
-                    &caption(item),
-                    FontId::proportional(kit::CAPTION),
-                    t.sub,
-                    Align::Min,
-                );
-            }
-            None => kit::text(
-                ui,
-                side,
-                "—",
-                FontId::proportional(16.),
-                t.sub,
-                Align::Center,
-            ),
-        }
+        let bounds = Rect::from_min_size(
+            rect.min + vec2(10. + width * i as f32, 28.),
+            vec2(width - 18., 21.),
+        );
+        let color = match item {
+            Some(Item::Unavailable(_)) => t.warning,
+            None => t.sub,
+            _ => side_color(t, i),
+        };
+        let summary = item
+            .as_ref()
+            .map(caption)
+            .unwrap_or_else(|| "Absent".into());
+        kit::text(
+            ui,
+            bounds,
+            &format!("{}  ·  {summary}", SIDES[i]),
+            FontId::proportional(kit::CAPTION),
+            color,
+            Align::Min,
+        );
     }
     if response.has_focus() {
         ui.painter()
@@ -120,10 +131,14 @@ fn row(ui: &mut Ui, t: Palette, pair: &Pair, selected: bool) -> Response {
             ui.set_max_width(520.);
             ui.label(kit::section(&pair.name));
             for (side, entry) in pair.entries.iter().enumerate() {
-                if let Some(item) = entry {
-                    ui.label(pair.paths[side].display().to_string());
-                    ui.label(kit::small(t, item.detail()));
-                }
+                ui.label(format!("{}: {}", SIDES[side], pair.paths[side].display()));
+                ui.label(kit::small(
+                    t,
+                    entry
+                        .as_ref()
+                        .map(Item::detail)
+                        .unwrap_or_else(|| "Absent".into()),
+                ));
             }
         })
 }
@@ -147,12 +162,24 @@ impl App {
                     self.run(&ctx);
                 }
             }
-            if kit::glyph_button(ui, "\u{e711}", "Clear both paths").clicked() {
-                self.paths = [String::new(), String::new()];
+            if ui
+                .button(if self.third {
+                    "Remove third"
+                } else {
+                    "+ Third location"
+                })
+                .clicked()
+            {
+                self.third = !self.third;
+                self.paths[2].clear();
+                self.clear_result();
+            }
+            if kit::glyph_button(ui, "\u{e711}", "Clear paths").clicked() {
+                self.paths = Default::default();
                 self.clear_result();
             }
         });
-        ui.columns(2, |columns| {
+        ui.columns(self.sides(), |columns| {
             for (i, col) in columns.iter_mut().enumerate() {
                 kit::card(t)
                     .inner_margin(Margin::symmetric(12, 10))
@@ -160,8 +187,8 @@ impl App {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(["Left", "Right"][i])
-                                    .color([t.series[2], t.series[0]][i])
+                                RichText::new(SIDES[i])
+                                    .color(side_color(t, i))
                                     .font(kit::bold(kit::SECTION)),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -171,7 +198,11 @@ impl App {
                                 if kit::glyph_button(
                                     ui,
                                     "\u{e8a5}",
-                                    ["Choose a file  (Ctrl+O)", "Choose a file  (Ctrl+Shift+O)"][i],
+                                    [
+                                        "Choose a file  (Ctrl+O)",
+                                        "Choose a file  (Ctrl+Shift+O)",
+                                        "Choose a file",
+                                    ][i],
                                 )
                                 .clicked()
                                 {
@@ -181,8 +212,7 @@ impl App {
                         });
                         let response = ui.add_sized(
                             [ui.available_width(), kit::CONTROL],
-                            TextEdit::singleline(&mut self.paths[i])
-                                .hint_text("File or folder path"),
+                            TextEdit::singleline(&mut self.paths[i]).hint_text("Drive or UNC path"),
                         );
                         if response.changed() {
                             self.clear_result();
@@ -203,25 +233,30 @@ impl App {
                 ui,
                 t,
                 "\u{e8aa}",
-                "Drop two files or two folders",
-                "Choose the same kind on both sides. Compare folder trees, inspect document text or highlight changed image pixels. Your files stay untouched.",
+                "Drop two or three files or folders",
+                "Compare local, synced and mapped folders or a trusted \\\\server\\share. Use the same kind at every location. Contents decide equality, not clocks. Nothing is synced, changed or selected as a winner.",
             );
             return;
         };
+        for issue in &result.root_issues {
+            ui.add(Label::new(RichText::new(issue).color(t.warning)).truncate())
+                .on_hover_text(issue);
+        }
         let old = (self.filter, self.query.clone());
         ui.horizontal_wrapped(|ui| {
             kit::badge(ui, t, &format!("{} different", result.differences));
-            ui.label(kit::small(
-                t,
-                format!(
-                    "{} same",
-                    result.rows.len() - result.differences - result.skipped
-                ),
-            ));
+            if result.conflicts > 0
+                && ui.button(RichText::new(format!("{} conflicts", result.conflicts)).color(t.danger))
+                    .on_hover_text("Diverging bytes or types. No winner is assumed.")
+                    .clicked()
+            {
+                self.filter = Filter::Conflicts;
+                self.query.clear();
+            }
             if result.skipped > 0
                 && ui
-                    .button(RichText::new(format!("{} skipped", result.skipped)).color(t.warning))
-                    .on_hover_text("Show unreadable paths and reparse points")
+                    .button(RichText::new(format!("{} unknown", result.skipped)).color(t.warning))
+                    .on_hover_text("Unavailable sources are never counted as absent. Known conflicts may also have unknowns.")
                     .clicked()
             {
                 self.filter = Filter::Skipped;
@@ -232,17 +267,28 @@ impl App {
                 .selected_text(self.filter.label())
                 .show_ui(ui, |ui| {
                     for filter in [
+                        Filter::ToReview,
                         Filter::Differences,
-                        Filter::Changed,
+                        Filter::Conflicts,
+                        Filter::Missing,
                         Filter::LeftOnly,
                         Filter::RightOnly,
-                        Filter::Same,
-                        Filter::Skipped,
-                        Filter::All,
                     ] {
                         ui.selectable_value(&mut self.filter, filter, filter.label());
                     }
+                    if self.third {
+                        ui.selectable_value(&mut self.filter, Filter::ThirdOnly, Filter::ThirdOnly.label());
+                        for pair in PAIRS {
+                            let filter = Filter::Pair(pair);
+                            ui.selectable_value(&mut self.filter, filter, filter.label());
+                        }
+                    }
+                    for filter in [Filter::Same, Filter::Skipped, Filter::All] {
+                        ui.selectable_value(&mut self.filter, filter, filter.label());
+                    }
                 });
+        });
+        ui.horizontal(|ui| {
             kit::search(
                 ui,
                 &mut self.query,
@@ -263,7 +309,11 @@ impl App {
                 t,
                 "\u{e721}",
                 if empty {
-                    "Both folders are empty"
+                    if result.root_issues.is_empty() {
+                        "Folders are empty"
+                    } else {
+                        "No readable entries"
+                    }
                 } else {
                     "No matching paths"
                 },
@@ -278,15 +328,11 @@ impl App {
         ui.label(kit::small(
             t,
             format!(
-                "{} shown  ·  Select a row to inspect. Right-click for paths and full hashes.",
-                self.visible.len()
+                "{} of {}  ·  {} reviewed  ·  Select a row to inspect. Right-click for paths and hashes.",
+                self.visible.len(), result.rows.len(), self.reviewed.len()
             ),
         ))
-        .on_hover_text(format!(
-            "Left: {}\nRight: {}",
-            result.roots[0].display(),
-            result.roots[1].display()
-        ));
+        .on_hover_text(result.roots.iter().enumerate().map(|(i, path)| format!("{}: {}", SIDES[i], path.display())).collect::<Vec<_>>().join("\n"));
         ui.spacing_mut().item_spacing.y = 4.;
         ScrollArea::vertical()
             .id_salt("pairs")
@@ -295,17 +341,24 @@ impl App {
                 for position in range {
                     let index = self.visible[position];
                     let pair = &result.rows[index];
-                    let response = row(ui, t, pair, self.active == Some(index));
+                    let response = row(
+                        ui,
+                        t,
+                        pair,
+                        self.active == Some(index),
+                        self.reviewed.contains(&index),
+                    );
                     if response.clicked() {
                         self.inspect(ui.ctx(), index);
                     }
                     response.context_menu(|ui| {
-                        if ui.button("Inspect both sides").clicked() {
+                        if ui.button("Inspect versions").clicked() {
                             self.inspect(ui.ctx(), index);
                             ui.close();
                         }
-                        copy_options(ui, pair, 0);
-                        copy_options(ui, pair, 1);
+                        for side in 0..pair.entries.len() {
+                            copy_options(ui, pair, side);
+                        }
                     });
                 }
             });
@@ -317,8 +370,8 @@ impl App {
                 ui,
                 t,
                 "\u{e721}",
-                "Choose a pair first",
-                "Compare two files or select a result in a folder comparison.",
+                "Choose versions to inspect",
+                "Compare two files or select a path in your results.",
             );
             if kit::primary(ui, t, "Compare").clicked() {
                 self.page = COMPARE;
@@ -348,11 +401,48 @@ impl App {
                 }
             }
             ui.colored_label(tint(t, pair.status), pair.status.label());
+            let mut reviewed = self.reviewed.contains(&index);
+            if ui
+                .checkbox(&mut reviewed, "Reviewed")
+                .on_hover_text(
+                    "Mark for this scan only. Use To review to find remaining differences.",
+                )
+                .changed()
+            {
+                if reviewed {
+                    self.reviewed.insert(index);
+                } else {
+                    self.reviewed.remove(&index);
+                }
+                if self.filter == Filter::ToReview {
+                    self.refilter();
+                }
+            }
             ui.add(Label::new(kit::section(&pair.name)).truncate())
                 .on_hover_text(&pair.name);
         });
+        if self.third {
+            ui.horizontal_wrapped(|ui| {
+                for sides @ [a, b] in PAIRS {
+                    let label =
+                        format!("{} / {}  ·  {}", SIDES[a], SIDES[b], relation(pair, sides));
+                    if ui.selectable_label(self.pair == sides, label).clicked()
+                        && self.pair != sides
+                    {
+                        self.inspect_pair(ui.ctx(), index, sides);
+                    }
+                }
+            });
+        }
+        for (side, entry) in pair.entries.iter().enumerate() {
+            if let Some(Item::Unavailable(reason)) = entry {
+                let issue = format!("{}: {reason}", SIDES[side]);
+                ui.add(Label::new(RichText::new(&issue).color(t.warning)).truncate())
+                    .on_hover_text(issue);
+            }
+        }
         ui.columns(2, |columns| {
-            for (i, col) in columns.iter_mut().enumerate() {
+            for (i, col) in self.pair.into_iter().zip(columns.iter_mut()) {
                 let item = pair.entries[i].as_ref();
                 let title = pair.paths[i]
                     .file_name()
@@ -364,11 +454,11 @@ impl App {
                     .show(col, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 3.;
-                        let text = format!("{}  ·  {title}", ["Left", "Right"][i]);
+                        let text = format!("{}  ·  {title}", SIDES[i]);
                         ui.add(
                             Label::new(
                                 RichText::new(text)
-                                    .color([t.series[2], t.series[0]][i])
+                                    .color(side_color(t, i))
                                     .font(kit::bold(kit::BODY)),
                             )
                             .truncate(),
@@ -395,15 +485,17 @@ impl App {
                 Content::Lines(view) => view.show(ui, t),
                 Content::Image(view) => view.show(ui, t),
             }
-        } else if pair.status == Status::Skipped {
-            for item in pair.entries.iter().flatten() {
-                if let Item::Unavailable(message) = item {
-                    ui.colored_label(t.warning, message);
-                }
-            }
-        } else if pair.status == Status::TypeConflict {
+        } else if pair.pair_status(self.pair) == Status::Skipped {
+            ui.label("Check access, reconnect the share or make the file available offline. Press F5 to rescan.");
+        } else if pair.pair_status(self.pair) == Status::TypeConflict {
             ui.label("A folder and a file share this path. Their contents cannot be aligned.");
-        } else if !pair.viewable() {
+        } else if self.pair.iter().all(|&s| pair.entries[s].is_none()) {
+            ui.label("Neither of these locations contains this path.");
+        } else if self
+            .pair
+            .iter()
+            .any(|&s| matches!(pair.entries[s], Some(Item::Folder)))
+        {
             let prefix = format!("{}\\", pair.name);
             ui.label("Folder rows compare existence and type. Children are compared separately.");
             if ui.button("Show children in results").clicked() {
@@ -420,7 +512,9 @@ pub(super) fn guide(ui: &mut Ui, t: Palette) {
     ui.heading("Comparison guide");
     ScrollArea::vertical().show(ui, |ui| {
         for (title, message) in [
-            ("Compare without changing either side", "Drop a pair or use the file and folder buttons. Ctrl+O and Ctrl+Shift+O pick left and right files. Ctrl+Enter compares; F5 rescans."),
+            ("Read-only review", "Drop two or three files or folders. Add Third location to compare another copy. Ctrl+O and Ctrl+Shift+O pick left and right files. Ctrl+Enter compares; F5 rescans."),
+            ("Conflict or missing?", "Different readable copies or types conflict, even if two match. An absent copy alone is not a conflict. Time stamps and majority never decide a winner. Inspect each pair, mark paths Reviewed, then use To review. Rescanning clears marks."),
+            ("Networks and sync", "Use trusted mapped drives or \\\\server\\share paths. Windows may authenticate to a share. Unknown means not verified, not absent. Check permissions or make online-only files available on this device before rescanning."),
             ("Folders", "Relative paths match exactly, including case. Files are checked by size and BLAKE3 content. Folders describe their own existence and type, not the state of every child. Check skipped links or unreadable paths before trusting a result."),
             ("Text and documents", "Inserted or removed lines are shaded, with stronger color on edited spans. Use the column slider for long lines. Word and OpenDocument show extracted body text; changes in layout or embedded objects can still change the file hash."),
             ("Images", "Split shows originals. Overlay mixes right over left. Changes isolates the mask; Highlight tints changed RGBA pixels. Drag to pan. Double-click to fit. The outline marks the current region."),

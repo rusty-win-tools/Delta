@@ -4,12 +4,19 @@
 
 [Download for Windows](https://github.com/rusty-win-tools/Delta/releases/latest)
 
-Delta is a read-only, side-by-side comparison tool. Drop two files or two folders, use the file and folder buttons, or launch `Delta.exe "left path" "right path"`. Use **Compare** after editing paths. The two inputs may have different names.
+Delta compares versions without syncing, replacing or deleting them. Drop two or three files or folders, use the picker buttons, or launch `Delta.exe "left path" "right path" ["third path"]`. Use **Compare** after editing paths. Use files at every location or folders at every location. The roots can have different names.
+
+## Review a working set
+
+1. Choose a local folder for **Left**, a trusted mapped drive or UNC folder such as `\\server\share\specs` for **Right**, and **+ Third location** for a locally synced folder. These labels do not imply priority. Use Windows to connect to the share first.
+2. Review the relative paths, sizes and short content fingerprints. **Changed** (two inputs), **Conflict** (three) and **Type conflict** mean readable copies disagree. Two matching copies do not make the third wrong. **No right**, for example, means matching left and third copies and no right copy. There is no saved ancestor, deletion inference, clock comparison or automatic winner.
+3. Filter by conflicts, missing copies, one location only, unknowns or the difference between a particular pair. Path search works within the filter. In **Inspect**, switch between the three pair buttons to see exactly which versions agree and compare their contents. **Reviewed** removes a path from **To review**, not from disk. Marks last until paths change or you rescan.
+4. **Unknown** means a location or item could not be verified, not an absent or identical copy. Unknowns propagate below inaccessible folders. A disagreement between two readable files is still a conflict if the third is unknown; the counts can overlap. Check the reason, reconnect or make online-only files available on this device, then press **F5**.
 
 ## Read the results
 
-- **Folders:** Delta walks both trees, including hidden files and empty folders. It matches exact, case-sensitive relative paths, then compares file sizes and BLAKE3 hashes of the full primary data streams. A folder row describes that folder's existence and type, **not** equality of all its children. Select it to show the child paths. Renames appear as separate paths.
-- **Inspect:** Click a file for an aligned preview. Right-click a row or pane header to copy a path or full digest. Hover for details. A one-sided file is compared against an absent side. File/folder conflicts and **Skipped** entries are shown explicitly. Re-run the comparison if the files change.
+- **Folders:** Delta walks the trees, including hidden files and empty folders. It matches exact, case-sensitive relative paths, then compares file sizes and BLAKE3 hashes of the full primary data streams. A folder row describes that folder's existence and type, **not** equality of all its children. Select it to show the child paths. Renames appear as separate paths.
+- **Inspect:** Click a file for an aligned preview. Right-click a row or pane header to copy a path or full digest. Hover for details. A one-sided file is compared against an absent side. Re-run the comparison if the files change.
 - **Text:** UTF-8 with or without a BOM, and BOM-marked UTF-16 LE/BE. Shading marks changed lines; stronger shading marks the span between common prefixes and suffixes. Differing LF/CRLF endings and an absent final newline are labeled. Scroll both panes together, use the column slider for long lines, or right-click to copy the displayed line. Tabs display as four spaces. The alignment algorithm can use coarser blocks on difficult inputs.
 - **Documents:** DOCX, DOCM and ODT are read as ZIP/XML packages, not launched in Office. Delta compares extracted body text, including paragraphs and common breaks. It does not execute macros, follow relationships, or render page layout, styles, images, headers, comments or tracked edits as a word processor would. Legacy DOC, PDF and encrypted packages are not supported as text.
 - **Images:** PNG, JPEG, BMP, ICO, GIF and WebP use the decoded still/first frame, converted to 8-bit RGBA and aligned at top left. **Highlight** tints differing pixels. **Overlay** adjusts the right image's opacity over the left. **Changes** isolates the mask. A missing pixel differs from a transparent one. Adjacent changed 16×16 tiles form navigation regions. Drag to pan, zoom with the buttons, or double-click to fit. Counts use the full decoded canvas; display textures may be reduced to fit the GPU (maximum 4096 pixels per side).
@@ -29,11 +36,11 @@ The status compares file bytes, not just the visible preview. Different encoding
 
 ## Limits and privacy
 
-Use ordinary drive-letter paths. Parent traversal, device paths, UNC paths and reparse points such as junctions, symbolic links and some cloud placeholders are not followed. Skipped or locked items are **unknown**, not a match. Comparisons are snapshots, not continuous monitoring. The directory limit is 200,000 distinct paths and 128 levels. Previews are rechecked against the scanned file hash before display.
+Use drive-letter or UNC file paths. Windows may authenticate and read data over the network for locations you supply; only choose trusted shares. Delta requests no recall and skips offline/recall-marked items. Locally available Windows cloud-tagged items are allowed. Other reparse points (including junctions and symbolic links), parent traversal and device names are not followed. Sync provider behavior varies. Cancel is checked between filesystem calls and read chunks, not while Windows waits for a share. Scans are not atomic snapshots or monitoring. The directory limit is 200,000 distinct paths and 128 levels. Previews are rechecked against the scanned file hash before display.
 
 Text previews are limited to 4 MiB and 100,000 lines per side. Documents and images have a 32 MiB input limit. Document XML is capped at 12 MiB and 300,000 nodes. The combined image canvas is limited to 8192 pixels per side and 16,777,216 pixels. Binary or oversized inputs can be inspected as a hex preview of the first 64 KiB. File system timestamps, permissions and alternate streams are not compared.
 
-Delta does not modify either input, keep a comparison history, upload data or use telemetry. The shared shell stores appearance preferences and a session lock in `%LOCALAPPDATA%\Delta`. Clipboard actions are explicit.
+Delta does not modify inputs, keep a comparison history, upload data or use telemetry. The shared shell stores appearance preferences and a session lock in `%LOCALAPPDATA%\Delta`. Clipboard actions are explicit.
 
 ## Build
 

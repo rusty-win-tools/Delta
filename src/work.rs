@@ -82,6 +82,10 @@ impl<T: Send + 'static> Job<T> {
     pub fn show(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spinner();
+            if self.progress.stopped.load(Ordering::Relaxed) {
+                ui.label("Cancelling after Windows finishes the current request…");
+                return;
+            }
             if self.cancellable && ui.button("Cancel").clicked() {
                 self.progress.stopped.store(true, Ordering::Relaxed);
             }
