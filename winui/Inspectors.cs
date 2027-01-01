@@ -16,8 +16,16 @@ public sealed partial class MainWindow
     private readonly TextBlock textInfo = Detail("");
     private readonly TextBlock lineRange = Detail("");
     private readonly ListView lines = new() { Height = 336 };
-    private readonly TextBlock fullText = Detail("");
-    private readonly Slider column = new() { Header = "First visible column", Minimum = 1, Maximum = 2, Value = 1, StepFrequency = 1 };
+    private readonly TextBlock[] fullText = [Detail(""), Detail("")];
+    private readonly TextBlock[] fullTitle = [Label(""), Label("")];
+    private readonly ScrollViewer completeLines = new() { MaxHeight = 216, Visibility = Visibility.Collapsed };
+    private readonly Border changeTools = new();
+    private readonly Border pageTools = new();
+    private readonly Button previousLines = new() { Content = "Previous lines" };
+    private readonly Button nextLines = new() { Content = "Next lines" };
+    private readonly Slider column = new() { Minimum = 1, Maximum = 2, Value = 1, StepFrequency = 1 };
+    private readonly TextBlock columnLabel = Detail("Column 1");
+    private readonly Border columnControl = new();
     private readonly DispatcherTimer columnDelay = new() { Interval = TimeSpan.FromMilliseconds(140) };
     private readonly StackPanel imageView = new() { Visibility = Visibility.Collapsed };
     private readonly TextBlock imageInfo = Detail("");
@@ -25,6 +33,10 @@ public sealed partial class MainWindow
     private readonly ComboBox display = new() { Items = { "Side by side", "Overlay", "Changes only" }, SelectedIndex = 0 };
     private readonly CheckBox tint = new() { Content = "Highlight", IsChecked = true };
     private readonly Slider opacity = new() { Minimum = 0, Maximum = 100, Value = 50, Width = 140 };
+    private readonly TextBlock opacityLabel = Detail("");
+    private readonly Border opacityControl = new();
+    private readonly Border regionTools = new();
+    private readonly TextBlock zoomLabel = Detail("");
     private readonly Grid canvas = new() { Height = 344, ColumnSpacing = 6, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
     private readonly Canvas[] panes = [new(), new()];
     private readonly Border[] outlines = [new(), new()];
@@ -46,19 +58,35 @@ public sealed partial class MainWindow
         canvasWidth = canvasHeight = 0;
         lines.Items.Clear();
         leftImage.Source = rightImage.Source = overlayImage.Source = leftMask.Source = rightMask.Source = null;
-        fullText.Text = "";
+        completeLines.Visibility = Visibility.Collapsed;
+        foreach (var text in fullText) text.Text = "";
+        previewHint.Visibility = Visibility.Visible;
         previewHint.Text = "Choose View pair to inspect the selected versions.";
     }
 
     private FrameworkElement BuildLineViewer()
     {
         AutomationProperties.SetName(lines, "Aligned lines with underlined changes");
-        var jumps = Toolbar(ActionButton("Previous change", () => JumpChange(-1)), ActionButton("Next change", () => JumpChange(1)));
-        var paging = Toolbar(ActionButton("Previous lines", () => PageLines(-80)), ActionButton("Next lines", () => PageLines(80)));
-        fullText.FontFamily = new FontFamily("Consolas");
-        lines.SelectionChanged += (_, _) => fullText.Text = "";
+        AutomationProperties.SetName(column, "First visible column");
+        var back = ActionButton("Previous change", () => JumpChange(-1));
+        var forward = ActionButton("Next change", () => JumpChange(1));
+        ToolTipService.SetToolTip(back, "Previous change (Shift+F7)");
+        ToolTipService.SetToolTip(forward, "Next change (F7)");
+        changeTools.Child = RustyUi.Toolbar(back, forward);
+        previousLines.Click += async (_, _) => await GuardAsync(() => PageLines(-80));
+        nextLines.Click += async (_, _) => await GuardAsync(() => PageLines(80));
+        pageTools.Child = RustyUi.Toolbar(previousLines, nextLines, ActionButton("Read selected lines", ReadLines));
+        columnControl.Child = PairGrid(column, columnLabel);
+        Border FullLine(int i)
+        {
+            fullText[i].FontFamily = new FontFamily("Consolas");
+            return RustyUi.Inset(new StackPanel { Spacing = 6, Children = { fullTitle[i], fullText[i] } });
+        }
+        completeLines.Content = RustyUi.Pair(FullLine(0), FullLine(1), 640);
+        lines.SelectionChanged += (_, _) => completeLines.Visibility = Visibility.Collapsed;
         column.ValueChanged += (_, _) =>
         {
+            columnLabel.Text = $"Column {column.Value:N0}";
             if (lineView.Visibility != Visibility.Visible) return;
             columnDelay.Stop();
             columnDelay.Start();
@@ -75,9 +103,8 @@ public sealed partial class MainWindow
             Spacing = 8,
             Children =
             {
-                textInfo, PairGrid(lineRange, jumps), column, lines,
-                PairGrid(paging, ActionButton("Read selected lines", ReadLines)),
-                new ScrollViewer { Content = fullText, MaxHeight = 208 }
+                PairGrid(textInfo, changeTools), columnControl, lines,
+                RustyUi.Pair(lineRange, pageTools, 710, .75), completeLines
             }
         }));
         return lineView;
@@ -92,7 +119,9 @@ public sealed partial class MainWindow
         if (data.GetProperty("warning").GetString() is string warning) textInfo.Text += "\n" + warning;
         column.Value = 1;
         column.Maximum = Math.Max(2, data.GetProperty("columns").GetInt32());
-        column.Visibility = ShowIf(column.Maximum > 20);
+        columnControl.Visibility = ShowIf(column.Maximum > 20);
+        changeTools.Visibility = ShowIf(changes.Length > 0);
+        pageTools.Visibility = lines.Visibility = ShowIf(lineCount > 0);
         lineView.Visibility = Visibility.Visible;
         await ReadPage(changes.Length == 0 ? 0 : Math.Max(0, changes[0] - 3));
     }
@@ -126,8 +155,8 @@ public sealed partial class MainWindow
         var missing = cell.ValueKind == JsonValueKind.Null;
         var value = CellText(cell);
         var number = missing ? "" : cell.GetProperty("number").GetInt32().ToString();
-        var gutter = Caption((changed && !missing ? side == 0 ? "− " : "+ " : "") + number);
-        gutter.Width = 62;
+        var gutter = RustyUi.Cell((changed && !missing ? side == 0 ? "− " : "+ " : "") + number, numeric: true, muted: true);
+        gutter.Width = 52;
         var line = new TextBlock { FontFamily = new FontFamily("Consolas"), TextTrimming = TextTrimming.CharacterEllipsis };
         if (changed && !missing)
         {
@@ -140,7 +169,7 @@ public sealed partial class MainWindow
             line.Inlines.Add(new Run { Text = value[end..] });
         }
         else line.Text = value;
-        var body = new Grid();
+        var body = new Grid { ColumnSpacing = 10 };
         body.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         body.ColumnDefinitions.Add(new ColumnDefinition());
         Grid.SetColumn(line, 1);
@@ -148,7 +177,7 @@ public sealed partial class MainWindow
         body.Children.Add(line);
         return new Border
         {
-            Padding = new Thickness(6), Child = body,
+            Padding = new Thickness(4, 3, 4, 3), Child = body,
             Background = changed && !missing ? new SolidColorBrush(side == 0 ? Microsoft.UI.Colors.OrangeRed : Microsoft.UI.Colors.SeaGreen) { Opacity = 0.15 } : null
         };
     }
@@ -164,8 +193,11 @@ public sealed partial class MainWindow
         {
             var cells = row.GetProperty("cells");
             var changed = row.GetProperty("changed").GetBoolean();
-            var content = PairGrid(LineCell(cells[0], changed, 0), LineCell(cells[1], changed, 1), true);
-            var item = new ListViewItem { Content = content, HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(0) };
+            var content = RustyUi.Cells((LineCell(cells[0], changed, 0), 1), (LineCell(cells[1], changed, 1), 1));
+            var item = new ListViewItem
+            {
+                Content = content, Style = StyleFor("ResultItem"), Padding = new(0), Margin = new(0), MinHeight = 26
+            };
             AutomationProperties.SetName(item, $"{(changed ? "Changed" : "Same")}: {CellText(cells[0])} to {CellText(cells[1])}");
             var index = offset + lines.Items.Count;
             var menu = new MenuFlyout();
@@ -183,6 +215,9 @@ public sealed partial class MainWindow
         }
         lineRange.Text = lineCount == 0 ? "Both previews are empty."
             : $"Rows {offset + 1:N0}–{offset + lines.Items.Count:N0} of {lineCount:N0}";
+        previousLines.IsEnabled = offset > 0;
+        nextLines.IsEnabled = offset + lines.Items.Count < lineCount;
+        previousLines.Visibility = nextLines.Visibility = ShowIf(offset > 0 || offset + lines.Items.Count < lineCount);
         if (changeIndex >= 0 && changes[changeIndex] >= offset && changes[changeIndex] < offset + lines.Items.Count)
         {
             lineRange.Text += $"  ·  Change {changeIndex + 1:N0} of {changes.Length:N0}";
@@ -204,7 +239,16 @@ public sealed partial class MainWindow
         var row = await CallAsync(new { op = "fullLine", index = lineOffset + lines.SelectedIndex });
         var cells = row.GetProperty("cells");
         var (a, b) = Pairs[pair.SelectedIndex];
-        fullText.Text = $"{Sides[a]}\n{CellText(cells[0])}\n\n{Sides[b]}\n{CellText(cells[1])}";
+        for (var i = 0; i < 2; i++)
+        {
+            var side = Sides[i == 0 ? a : b];
+            fullTitle[i].Text = cells[i].ValueKind == JsonValueKind.Null ? $"{side} · No line"
+                : $"{side} · Line {cells[i].GetProperty("number").GetInt32():N0}";
+            fullText[i].Text = CellText(cells[i]);
+        }
+        completeLines.Visibility = Visibility.Visible;
+        completeLines.ChangeView(null, 0, null);
+        completeLines.StartBringIntoView();
     });
 
     private FrameworkElement BuildImageViewer()
@@ -214,6 +258,8 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(leftImage, "First version");
         AutomationProperties.SetName(rightImage, "Second version");
         AutomationProperties.SetName(leftMask, "Changed pixels");
+        AutomationProperties.SetName(rightMask, "Changed pixels in the second version");
+        AutomationProperties.SetName(overlayImage, "Second version overlay");
         canvas.ColumnDefinitions.Add(new ColumnDefinition());
         canvas.ColumnDefinitions.Add(new ColumnDefinition());
         panes[0].Children.Add(leftImage);
@@ -264,14 +310,17 @@ public sealed partial class MainWindow
             }
             return Task.CompletedTask;
         });
+        opacityControl.Child = RustyUi.Toolbar(opacity, opacityLabel);
+        regionTools.Child = RustyUi.Toolbar(ActionButton("Previous region", () => JumpRegion(-1)),
+            ActionButton("Next region", () => JumpRegion(1)));
         imageView.Children.Add(Card(new StackPanel
         {
             Spacing = 8,
             Children =
             {
-                imageInfo, Toolbar(display, tint, opacity), regionLabel, canvas,
-                Toolbar(Zoom("Fit", 0), Zoom("1:1", 1), Zoom("Zoom out", 0.5), Zoom("Zoom in", 2),
-                    ActionButton("Previous region", () => JumpRegion(-1)), ActionButton("Next region", () => JumpRegion(1)))
+                imageInfo, RustyUi.Toolbar(display, tint, opacityControl), canvas,
+                RustyUi.Toolbar(Zoom("Fit", 0), Zoom("1:1", 1), Zoom("Zoom out", 0.5), Zoom("Zoom in", 2), zoomLabel),
+                PairGrid(regionLabel, regionTools)
             }
         }));
         return imageView;
@@ -308,11 +357,13 @@ public sealed partial class MainWindow
         leftMask.Opacity = mask ? 1 : 0.62;
         rightMask.Opacity = 0.62;
         tint.Visibility = ShowIf(!mask);
-        opacity.Visibility = ShowIf(!split && !mask);
+        opacityControl.Visibility = ShowIf(!split && !mask);
+        opacityLabel.Text = $"Opacity {opacity.Value:N0}%";
         if (canvasWidth <= 0 || canvasHeight <= 0 || canvas.ActualWidth <= 32) return;
         double width = (canvas.ActualWidth - canvas.ColumnSpacing) / (split ? 2 : 1);
         double height = canvas.Height;
         scale = fixedScale ?? Math.Clamp(Math.Min((width - 16) / canvasWidth, (height - 16) / canvasHeight), 0.001, 32);
+        zoomLabel.Text = $"Zoom {scale:P0}";
         double halfW = Math.Min(canvasWidth / 2, width / (2 * scale));
         double halfH = Math.Min(canvasHeight / 2, height / (2 * scale));
         centerX = Math.Clamp(centerX, halfW, canvasWidth - halfW);
@@ -331,9 +382,10 @@ public sealed partial class MainWindow
             }
         }
         foreach (var outline in outlines) outline.Visibility = ShowIf(regions.Length > 0 && (mask || tint.IsChecked == true));
+        regionTools.Visibility = ShowIf(regions.Length > 0);
         if (regions.Length == 0) { regionLabel.Text = "No visible pixel differences."; return; }
         var (bounds, pixels) = regions[region];
-        regionLabel.Text = $"Region {region + 1:N0} of {regions.Length:N0}   ·   {pixels:N0} pixels   ·   X {bounds.X:N0}, Y {bounds.Y:N0}   ·   {scale:P0}";
+        regionLabel.Text = $"Region {region + 1:N0} of {regions.Length:N0}   ·   {pixels:N0} pixels   ·   X {bounds.X:N0}, Y {bounds.Y:N0}";
         foreach (var outline in outlines)
         {
             Canvas.SetLeft(outline, x + bounds.X * scale - 3);
