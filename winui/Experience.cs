@@ -15,26 +15,32 @@ public sealed partial class MainWindow
         "Left only", "Right only", "Third only", "Left ≠ Right", "Left ≠ Third", "Right ≠ Third"
     ];
     private readonly List<(ScrollViewer Body, StackPanel Status, TextBlock Message, ProgressBar Bar, Button Cancel)> deltaPages = [];
-    private readonly TextBox[] locations = Sides.Select(side => new TextBox { PlaceholderText = $"{side} file or folder" }).ToArray();
+    private readonly TextBox[] locations = Sides.Select(side => new TextBox { Header = side, PlaceholderText = "File or folder path" }).ToArray();
     private readonly CheckBox third = new() { Content = "Third location" };
     private readonly StackPanel results = new() { Spacing = 10, Visibility = Visibility.Collapsed };
-    private readonly TextBlock totals = Detail("");
+    private readonly Border comparePrompt = new();
+    private readonly Border totals = new();
+    private readonly Border pathHeader = new();
+    private readonly Border emptyResults = new();
+    private readonly StackPanel resultTools = new() { Spacing = 8 };
+    private readonly Button previousPaths = new() { Content = "Previous" };
+    private readonly Button nextPaths = new() { Content = "Next" };
     private readonly TextBlock pageRange = Detail("");
     private readonly TextBox search = new() { PlaceholderText = "Search relative paths" };
     private readonly DispatcherTimer searchDelay = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private readonly ComboBox filter = new();
-    private readonly ListView paths = new() { Height = 256 };
+    private readonly ListView paths = new() { MaxHeight = 320 };
     private readonly TextBlock selectedName = Detail("");
     private readonly StackPanel inspect = new() { Spacing = 12, Visibility = Visibility.Collapsed };
-    private readonly TextBlock inspectEmpty = Detail("Compare locations and select a result to inspect.");
+    private readonly StackPanel inspectEmpty = new() { Spacing = 10 };
     private readonly TextBlock inspectTitle = Detail("");
-    private readonly TextBlock metadata = Detail("");
     private readonly TextBlock[] sideHeaders = [Label(""), Label("")];
     private readonly ComboBox pair = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBlock previewHint = Detail("");
     private readonly TextBlock warnings = Detail("");
-    private readonly StackPanel versionActions = new() { Spacing = 6 };
-    private readonly StackPanel fileNavigation = Toolbar();
+    private readonly Border versionActions = new();
+    private readonly Panel fileNavigation = RustyUi.Toolbar();
+    private Button? showChildren, inspectChildren, markPath, markPair;
     private JsonElement[] visiblePaths = [];
     private JsonElement current;
     private ulong comparison;
@@ -48,18 +54,19 @@ public sealed partial class MainWindow
         Text = value, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, VerticalAlignment = VerticalAlignment.Center
     };
 
-    private static StackPanel Toolbar(params FrameworkElement[] tools)
+    private static TextBlock Note(string text)
     {
-        var bar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        foreach (var item in tools) bar.Children.Add(item);
-        return bar;
+        var note = Caption(text);
+        note.TextWrapping = TextWrapping.Wrap;
+        note.TextTrimming = TextTrimming.None;
+        return note;
     }
 
-    private static Grid PairGrid(FrameworkElement left, FrameworkElement right, bool equal = false)
+    private static Grid PairGrid(FrameworkElement left, FrameworkElement right)
     {
         var grid = new Grid { ColumnSpacing = 10 };
         grid.ColumnDefinitions.Add(new ColumnDefinition());
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = equal ? new GridLength(1, GridUnitType.Star) : GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         Grid.SetColumn(right, 1);
         grid.Children.Add(left);
         grid.Children.Add(right);
@@ -68,9 +75,20 @@ public sealed partial class MainWindow
 
     private Grid DeltaPage(params FrameworkElement[] content)
     {
-        var body = new StackPanel { Spacing = 12 };
+        var body = new StackPanel { Spacing = 12, Padding = new(0, 0, 6, 4) };
         foreach (var item in content) body.Children.Add(item);
         var scroll = new ScrollViewer { Content = body, HorizontalScrollMode = ScrollMode.Disabled };
+        int index = deltaPages.Count;
+        scroll.SizeChanged += (_, args) =>
+        {
+            var height = args.NewSize.Height;
+            if (index == 0) paths.MaxHeight = Math.Clamp(height - 395, 200, 800);
+            if (index == 1)
+            {
+                lines.Height = Math.Clamp(height - 340, 208, 850);
+                canvas.Height = Math.Clamp(height - 325, 220, 870);
+            }
+        };
         var message = Caption("");
         message.VerticalAlignment = VerticalAlignment.Center;
         var progress = new ProgressBar();
@@ -151,6 +169,7 @@ public sealed partial class MainWindow
         visiblePaths = [];
         current = default;
         results.Visibility = inspect.Visibility = Visibility.Collapsed;
+        comparePrompt.Visibility = Visibility.Visible;
         inspectEmpty.Visibility = Visibility.Visible;
         ClearContent();
     }
@@ -166,9 +185,9 @@ public sealed partial class MainWindow
         var folder = ActionButton("Folder", () => PickLocation(index, true));
         AutomationProperties.SetName(file, $"Choose {side} file");
         AutomationProperties.SetName(folder, $"Choose {side} folder");
-        var label = Label(side);
-        label.Width = 52;
-        return Row(label, box, Toolbar(file, folder));
+        var tools = RustyUi.Toolbar(file, folder);
+        tools.VerticalAlignment = VerticalAlignment.Bottom;
+        return PairGrid(box, tools);
     }
 
     private void BuildPages()
@@ -191,14 +210,17 @@ public sealed partial class MainWindow
         optional.Visibility = Visibility.Collapsed;
         third.Checked += (_, _) => { optional.Visibility = Visibility.Visible; ClearResults(); };
         third.Unchecked += (_, _) => { optional.Visibility = Visibility.Collapsed; ClearResults(); };
+        var compare = ActionButton("Compare", Compare, true);
+        ToolTipService.SetToolTip(compare, "Compare (F5 or Ctrl+Enter)");
+        comparePrompt.Child = RustyUi.Empty("\uE8B7", "Compare files or folder trees",
+            "Drop two or three local files or folders, or enter a trusted share. Hidden files are read too. Nothing is written or synchronized.");
         var choices = Card(new StackPanel
         {
-            Spacing = 8,
+            Spacing = 10,
             Children =
             {
-                Heading("Locations"), Location(0), Location(1), optional,
-                PairGrid(third, Toolbar(ActionButton("Swap", SwapLocations), ActionButton("Clear paths", ClearLocations), ActionButton("Compare", Compare, true))),
-                Detail("Drop up to three local files or folders, or enter a trusted share. Compare (F5) reads hidden files too. Nothing is synchronized or written.")
+                RustyUi.Pair(Location(0), Location(1), 675), optional,
+                RustyUi.Toolbar(compare, ActionButton("Swap", SwapLocations), ActionButton("Clear paths", ClearLocations), third)
             }
         });
         search.KeyDown += async (_, e) =>
@@ -230,21 +252,26 @@ public sealed partial class MainWindow
         {
             if (!deltaBusy && comparison != 0 && filter.SelectedIndex >= 0) await GuardAsync(Search);
         };
-        var find = Row(filter, search, ActionButton("Filter", Search));
-        var shortcuts = Toolbar(ActionButton("To review", () => QuickFilter(1)),
-            ActionButton("Conflicts", () => QuickFilter(3)), ActionButton("Unknown", () => QuickFilter(5)));
-        var pages = Toolbar(ActionButton("Previous", () => TurnPage(-100)), ActionButton("Next", () => TurnPage(100)));
-        var actions = Toolbar(ActionButton("Inspect", InspectCurrent, true), ActionButton("Show children", ChildrenOfSelection),
-            ActionButton("Toggle reviewed", MarkReviewed), ActionButton("Clear filter", ResetFilter));
+        ToolTipService.SetToolTip(search, "Search relative paths (Ctrl+F)");
+        var find = Row(filter, search, RustyUi.Toolbar(ActionButton("Filter", Search), ActionButton("Clear filter", ResetFilter)));
+        previousPaths.Click += async (_, _) => await GuardAsync(() => TurnPage(-100));
+        nextPaths.Click += async (_, _) => await GuardAsync(() => TurnPage(100));
+        pathHeader.Style = StyleFor("Inset");
+        pathHeader.Padding = new(10, 6, 10, 6);
+        showChildren = ActionButton("Show children", ChildrenOfSelection);
+        markPath = ActionButton("Mark reviewed", MarkReviewed);
+        resultTools.Children.Add(selectedName);
+        resultTools.Children.Add(RustyUi.Toolbar(ActionButton("Inspect", InspectCurrent, true), showChildren, markPath));
         results.Children.Add(Card(new StackPanel
         {
             Spacing = 8,
             Children =
             {
-                PairGrid(totals, shortcuts), warnings, find, PairGrid(pageRange, pages), paths, selectedName, actions
+                totals, warnings, find, PairGrid(pageRange, RustyUi.Toolbar(previousPaths, nextPaths)),
+                pathHeader, paths, emptyResults, resultTools
             }
         }));
-        AddPage("Compare", "\uE8B7", DeltaPage(choices, results));
+        AddPage("Compare", "\uE8B7", DeltaPage(choices, comparePrompt, results));
 
         pair.SelectionChanged += async (_, _) =>
         {
@@ -253,28 +280,27 @@ public sealed partial class MainWindow
         };
         fileNavigation.Children.Add(ActionButton("Previous changed file", () => AdjacentFile(true)));
         fileNavigation.Children.Add(ActionButton("Next changed file", () => AdjacentFile(false)));
-        fileNavigation.Children.Add(ActionButton("Show children", ChildrenOfSelection));
+        inspectChildren = ActionButton("Show children", ChildrenOfSelection);
+        fileNavigation.Children.Add(inspectChildren);
+        markPair = ActionButton("Mark reviewed", MarkReviewed);
+        inspectEmpty.Children.Add(RustyUi.Empty("\uE8A1", "Select a result to inspect", "Compare locations, then choose a path to view its versions."));
+        inspectEmpty.Children.Add(ActionButton("Compare locations", () => { GoTo(0); return Task.CompletedTask; }, true));
+        inspectTitle.Style = StyleFor("SectionTitle");
+        inspectTitle.TextTrimming = TextTrimming.None;
         inspect.Children.Add(Card(new StackPanel
         {
             Spacing = 8,
             Children =
             {
-                inspectTitle, Row(ActionButton("Results", () => { GoTo(0); return Task.CompletedTask; }), pair,
-                    ActionButton("View pair", InspectCurrent, true)), fileNavigation, previewHint,
-                PairGrid(sideHeaders[0], sideHeaders[1], true)
+                PairGrid(inspectTitle, markPair),
+                Row(ActionButton("Results", () => { GoTo(0); return Task.CompletedTask; }), pair, ActionButton("View pair", InspectCurrent, true)),
+                fileNavigation, previewHint, RustyUi.Cells((sideHeaders[0], 1), (sideHeaders[1], 1))
             }
         }));
         inspect.Children.Add(BuildLineViewer());
         inspect.Children.Add(BuildImageViewer());
-        inspect.Children.Add(Card(new StackPanel
-        {
-            Spacing = 8,
-            Children =
-            {
-                PairGrid(Heading("File details"), ActionButton("Toggle reviewed", MarkReviewed)),
-                metadata, versionActions, Detail("Status compares complete file bytes. Encoding and metadata can differ even when previews look identical.")
-            }
-        }));
+        inspect.Children.Add(versionActions);
+        inspect.Children.Add(Note("Status compares complete file bytes. Encoding and metadata can differ even when previews look identical."));
         AddPage("Inspect", "\uE8A1", DeltaPage(inspectEmpty, inspect));
         AddPage("Guide", "\uE82D", ComparisonGuide());
     }
@@ -289,13 +315,28 @@ public sealed partial class MainWindow
     {
         static Border Section(string title, string description) =>
             Card(new StackPanel { Spacing = 6, Children = { Heading(title), Detail(description) } });
-        return DeltaPage(
+        var topics = RustyUi.Tiles(new[]
+        {
             Section("Compare without changing files", "Use two or three files, or two or three folders. Ctrl+O and Ctrl+Shift+O pick left and right files. Ctrl+Enter or F5 compares the chosen locations. Compare reads each file in full; it never synchronizes or chooses a winner."),
             Section("Review differences", "Conflicts mean readable copies disagree in bytes or type, even if two agree. Unknown means a copy could not be checked, not that it is absent. Inspect every pair and use To review to find unmarked paths. Editing the paths or rescanning clears your marks."),
             Section("Folders and shares", "Names match exactly, including case. Folder rows report whether each folder exists, not whether all its children match. Choose Show children to filter to that subtree. Windows may authenticate to network shares; only compare trusted locations. Make online-only files available locally first."),
             Section("Inspect text and documents", "The panes scroll together. Shading marks changed lines; underlining identifies the edited text. Use the column slider on long lines. Right-click a line, result or pane title for copy actions. DOCX, DOCM and ODT show body text only, not formatting or embedded objects. Binary and oversized inputs show up to 64 KiB in hex."),
             Section("Inspect images", "Highlight tints changed pixels. Overlay mixes the right version over the left; Changes only isolates the mask. Drag to pan and double-click to fit. The outline follows the current change region. Counts use full resolution even when the display image is reduced."),
-            Section("Navigation", "Ctrl+F  Filter paths     F7 / Shift+F7  Next or previous block or region\nAlt+Right / Alt+Left  Next or previous changed file in this filter\nEsc  Back to results     Ctrl+B  Toggle the sidebar     Ctrl+Alt+J  Worksets"));
+            Card(new StackPanel
+            {
+                Spacing = 6, Children =
+                {
+                    Heading("Navigation"),
+                    PairGrid(Note("Filter paths"), RustyUi.Badge("Ctrl+F")),
+                    PairGrid(Note("Next / previous change"), RustyUi.Badge("F7 / Shift+F7")),
+                    PairGrid(Note("Next / previous changed file"), RustyUi.Badge("Alt+Right / Alt+Left")),
+                    PairGrid(Note("Back to results"), RustyUi.Badge("Esc")),
+                    PairGrid(Note("Toggle sidebar"), RustyUi.Badge("Ctrl+B")),
+                    PairGrid(Note("Worksets"), RustyUi.Badge("Ctrl+Alt+J"))
+                }
+            })
+        }, 345, 2);
+        return DeltaPage(topics);
     }
 
     private Task Compare() => DeltaTask("Comparing file contents…", async () =>
@@ -311,8 +352,14 @@ public sealed partial class MainWindow
         GoTo(0);
         fileNavigation.Visibility = ShowIf(report.GetProperty("folder").GetBoolean());
         foreach (var index in new[] { 9, 11, 12 }) ((ComboBoxItem)filter.Items[index]).IsEnabled = roots.Length == 3;
-        totals.Text = $"{report.GetProperty("count").GetInt32():N0} paths  ·  {report.GetProperty("differences").GetInt32():N0} differences  ·  "
-            + $"{report.GetProperty("conflicts").GetInt32():N0} conflicts  ·  {report.GetProperty("unknown").GetInt32():N0} unknown";
+        totals.Child = RustyUi.Toolbar(
+            ActionButton($"All paths · {report.GetProperty("count").GetInt32():N0}", ResetFilter),
+            ActionButton($"Differences · {report.GetProperty("differences").GetInt32():N0}", () => QuickFilter(2)),
+            ActionButton($"Conflicts · {report.GetProperty("conflicts").GetInt32():N0}", () => QuickFilter(3)),
+            ActionButton($"Unknown · {report.GetProperty("unknown").GetInt32():N0}", () => QuickFilter(5)),
+            ActionButton("To review", () => QuickFilter(1)));
+        pathHeader.Child = PathColumns(RustyUi.Cell("Relative path", muted: true), "Status",
+            Sides.Take(roots.Length).Select(side => $"{side} bytes").ToArray(), true);
         warnings.Text = string.Join("\n", report.GetProperty("issues").EnumerateArray().Select(s => s.GetString()));
         warnings.Visibility = ShowIf(warnings.Text.Length > 0);
         noMatches = report.GetProperty("count").GetInt32() > 0 ? "No matching paths. Try All paths or clear the search."
@@ -321,6 +368,7 @@ public sealed partial class MainWindow
         filter.SelectedIndex = report.GetProperty("differences").GetInt32() > 0 && report.GetProperty("unknown").GetInt32() == 0 ? 2 : 0;
         search.Text = "";
         await LoadPaths(0, filter.SelectedIndex, "");
+        comparePrompt.Visibility = Visibility.Collapsed;
         results.Visibility = Visibility.Visible;
         if (!report.GetProperty("folder").GetBoolean() && roots.Length == 2) await ShowPair();
     });
@@ -332,6 +380,24 @@ public sealed partial class MainWindow
         int offset = firstPath + step;
         return offset < 0 || offset >= matches ? Task.CompletedTask
             : DeltaTask("Loading paths…", () => LoadPaths(offset, activeFilter, activeQuery));
+    }
+
+    private static string EntrySize(string detail)
+    {
+        var unit = detail.IndexOf(" bytes", StringComparison.Ordinal);
+        if (unit > 0 && ulong.TryParse(detail.AsSpan(0, unit), out var bytes)) return $"{bytes:N0}";
+        return detail.StartsWith("Unknown:", StringComparison.Ordinal) ? "Unknown" : detail;
+    }
+
+    private static Grid PathColumns(FrameworkElement path, string state, string[] versions, bool header = false)
+    {
+        var columns = new List<(FrameworkElement, double)>
+        {
+            (path, 2.8), (RustyUi.Cell(state, muted: header), 1.45)
+        };
+        foreach (var version in versions)
+            columns.Add((RustyUi.Cell(version, numeric: true, muted: header), 1.25));
+        return RustyUi.Cells(columns.ToArray());
     }
 
     private async Task LoadPaths(int offset, int mode, string query, bool typing = false)
@@ -352,16 +418,12 @@ public sealed partial class MainWindow
             var name = row.GetProperty("name").GetString() ?? "";
             var state = row.GetProperty("status").GetString() ?? "";
             if (row.GetProperty("reviewed").GetBoolean()) state += "  ✓";
-            var label = new TextBlock { Text = name, TextTrimming = TextTrimming.CharacterEllipsis };
-            var details = row.GetProperty("details").EnumerateArray().Select((detail, index) =>
-                $"{Sides[index]}: {detail.GetString()}").ToArray();
-            var shortDetails = Caption(string.Join("  ·  ", details.Select(detail => detail.Length > 35 ? detail[..35] + "…" : detail)));
-            shortDetails.TextTrimming = TextTrimming.CharacterEllipsis;
-            shortDetails.TextWrapping = TextWrapping.NoWrap;
+            var details = row.GetProperty("details").EnumerateArray().Select(detail => detail.GetString() ?? "").ToArray();
             var icon = new FontIcon { Glyph = row.GetProperty("folder").GetBoolean() ? "\uE8B7" : "\uE8A5", FontSize = 16 };
             var item = new ListViewItem
             {
-                HorizontalContentAlignment = HorizontalAlignment.Stretch, Content = Row(icon, new StackPanel { Children = { label, shortDetails } }, Caption(state))
+                Style = StyleFor("ResultItem"), Padding = new(10, 4, 10, 4),
+                Content = PathColumns(Row(icon, RustyUi.Cell(name), new Grid()), state, details.Select(EntrySize).ToArray())
             };
             var menu = new MenuFlyout();
             menu.Items.Add(DeltaMenu("Inspect versions", () => { paths.SelectedItem = item; return InspectCurrent(); }));
@@ -371,12 +433,20 @@ public sealed partial class MainWindow
                 menu.Items.Add(DeltaMenu("Show children", () => { paths.SelectedItem = item; return ChildrenOfSelection(); }));
             for (var side = 0; side < details.Length; side++) CopyOptions(menu, row, side);
             item.ContextFlyout = menu;
-            ToolTipService.SetToolTip(item, name + "\n" + string.Join("\n", details));
-            AutomationProperties.SetName(item, $"{name}, {state}");
+            ToolTipService.SetToolTip(item, name + "\n" + string.Join("\n", details.Select((detail, index) => $"{Sides[index]}: {detail}")));
+            AutomationProperties.SetName(item, $"{name}, {state}, " +
+                string.Join(", ", details.Select((detail, index) => $"{Sides[index]}: {detail.Split('·')[0]}")));
             paths.Items.Add(item);
         }
-        pageRange.Text = matches == 0 ? noMatches
-            : $"{offset + 1:N0}–{offset + visiblePaths.Length:N0} of {matches:N0}  ·  {reviewedCount:N0} reviewed";
+        previousPaths.Visibility = nextPaths.Visibility = ShowIf(matches > 100);
+        previousPaths.IsEnabled = firstPath > 0;
+        nextPaths.IsEnabled = firstPath + visiblePaths.Length < matches;
+        pathHeader.Visibility = paths.Visibility = ShowIf(matches > 0);
+        pageRange.Visibility = ShowIf(matches > 0 || reviewedCount > 0);
+        emptyResults.Visibility = ShowIf(matches == 0);
+        if (matches == 0) emptyResults.Child = RustyUi.Empty("\uE721", "No results", noMatches);
+        pageRange.Text = (matches == 0 ? "" : $"{offset + 1:N0}–{offset + visiblePaths.Length:N0} of {matches:N0}  ·  ")
+            + $"{reviewedCount:N0} reviewed";
         if (visiblePaths.Length > 0) paths.SelectedIndex = 0;
         else SelectPath();
     }
@@ -384,6 +454,7 @@ public sealed partial class MainWindow
     private void SelectPath()
     {
         ClearContent();
+        resultTools.Visibility = ShowIf(paths.SelectedIndex >= 0);
         if (paths.SelectedIndex < 0)
         {
             current = default;
@@ -396,22 +467,33 @@ public sealed partial class MainWindow
         var name = current.GetProperty("name").GetString();
         var status = current.GetProperty("status").GetString();
         var versions = current.GetProperty("details").EnumerateArray().Select(s => s.GetString() ?? "").ToArray();
-        selectedName.Text = string.Join("   ·   ", versions.Select((detail, i) =>
-            $"{Sides[i]}: {(detail.Length > 44 ? detail[..44] + "…" : detail)}"));
-        inspectTitle.Text = $"{name}  ·  {status}" + (current.GetProperty("reviewed").GetBoolean() ? "  ·  Reviewed" : "");
-        metadata.Text = string.Join("\n\n", versions.Select((detail, i) =>
-            $"{Sides[i]}  ·  {current.GetProperty("paths")[i].GetString()}\n{detail}"));
-        versionActions.Children.Clear();
+        bool reviewed = current.GetProperty("reviewed").GetBoolean();
+        selectedName.Text = inspectTitle.Text = $"{name}  ·  {status}" + (reviewed ? "  ·  Reviewed" : "");
+        if (markPath != null && markPair != null)
+            markPath.Content = markPair.Content = reviewed ? "Remove review mark" : "Mark reviewed";
+        if (showChildren != null && inspectChildren != null)
+            showChildren.Visibility = inspectChildren.Visibility = ShowIf(current.GetProperty("folder").GetBoolean());
+        var cards = new List<FrameworkElement>();
         for (int side = 0; side < versions.Length; side++)
         {
             var menu = new MenuFlyout();
             CopyOptions(menu, current, side);
-            var button = new DropDownButton { Content = $"{Sides[side]} · Copy", Flyout = menu };
+            var button = new DropDownButton { Content = "Copy", Flyout = menu };
+            AutomationProperties.SetName(button, $"Copy {Sides[side]} details");
             var context = new MenuFlyout();
             CopyOptions(context, current, side);
             button.ContextFlyout = context;
-            versionActions.Children.Add(button);
+            cards.Add(Card(new StackPanel
+            {
+                Spacing = 8, Children =
+                {
+                    PairGrid(Heading(Sides[side]), button),
+                    Detail(current.GetProperty("paths")[side].GetString() ?? ""),
+                    RustyUi.Inset(Detail(versions[side]))
+                }
+            }));
         }
+        versionActions.Child = RustyUi.Tiles(cards, 235, versions.Length);
         pair.ItemsSource = current.GetProperty("pairs").EnumerateArray().Select((s, i) =>
             $"{Sides[Pairs[i].A]} ↔ {Sides[Pairs[i].B]}  ·  {s.GetString()}").ToArray();
         pair.SelectedIndex = current.GetProperty("best").GetInt32();
@@ -485,8 +567,8 @@ public sealed partial class MainWindow
             return;
         }
         var data = await DeltaJob(new { op = "inspect", id = comparison, index = current.GetProperty("index").GetInt32(), pair = version });
-        previewHint.Text = $"{Sides[a]} → {Sides[b]}";
         if (data.GetProperty("kind").GetString() == "image") await DisplayImages(data);
         else await DisplayLines(data);
+        previewHint.Visibility = Visibility.Collapsed;
     }
 }
